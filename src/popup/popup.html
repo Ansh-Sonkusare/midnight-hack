@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=400">
+  <link rel="stylesheet" href="popup.css">
+  <title>Midnight Wallet</title>
+</head>
+<body>
+  <div id="app">
+    <!-- Status Bar -->
+    <div id="status-bar">
+      <div class="status-left">
+        <span id="status-dot" class="status-dot disconnected"></span>
+        <span id="network-badge" class="network-badge">undeployed</span>
+      </div>
+      <button id="refresh-btn" class="balance-refresh" title="Refresh">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+      </button>
+    </div>
+
+    <!-- Balance Card -->
+    <div id="balance-card">
+      <div class="balance-label">Balance</div>
+      <div id="balance-night" class="balance-night">--</div>
+      <div class="balance-dust">
+        DUST: <span id="balance-dust" class="balance-dust-value">--</span>
+      </div>
+      <div class="address-row">
+        <span id="address-display" class="address-pill mono">--</span>
+        <button id="copy-address-btn" class="address-copy-btn" title="Copy address">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Action Bar -->
+    <div id="action-bar">
+      <button class="action-btn active" data-tab="send">
+        <span class="action-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="5 12 12 5 19 12"/></svg>
+        </span>
+        <span class="action-label">Send</span>
+      </button>
+      <button class="action-btn" data-tab="receive">
+        <span class="action-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 19 19 12"/></svg>
+        </span>
+        <span class="action-label">Receive</span>
+      </button>
+      <button class="action-btn" data-tab="history">
+        <span class="action-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        </span>
+        <span class="action-label">History</span>
+      </button>
+      <button class="action-btn" data-tab="settings">
+        <span class="action-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </span>
+        <span class="action-label">Settings</span>
+      </button>
+    </div>
+
+    <!-- Import Prompt (shown when no wallet) -->
+    <div id="view-import" hidden>
+      <div id="import-view-overlay">
+        <div class="import-card">
+          <h2>Import Wallet</h2>
+          <p class="help-text">Enter your BIP-39 mnemonic (12 or 24 words) or 64-char hex seed to get started.</p>
+          <div class="input-group">
+            <textarea id="import-input" rows="3" placeholder="mnemonic or hex seed..."></textarea>
+          </div>
+          <button id="import-btn" class="btn-primary">Import</button>
+          <p id="import-error" class="error-text hidden"></p>
+          <hr>
+          <button id="import-dev-btn" class="btn-secondary">Use dev seed (pre-funded)</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Content Area -->
+    <div id="content">
+
+      <!-- Send Tab -->
+      <section id="view-send" class="tab-view hidden">
+        <h2>Send NIGHT</h2>
+        <div class="input-group">
+          <label for="send-address">Recipient address</label>
+          <input id="send-address" type="text" placeholder="mn_addr_undeployed...">
+        </div>
+        <div class="input-group">
+          <label for="send-amount">Amount (tNIGHT)</label>
+          <input id="send-amount" type="text" inputmode="decimal" placeholder="0.00">
+        </div>
+        <p id="send-status" class="status-text"></p>
+        <button id="send-btn" class="btn-primary">Send</button>
+        <p id="send-result" class="result-text hidden"></p>
+      </section>
+
+      <!-- Receive Tab -->
+      <section id="view-receive" class="tab-view hidden">
+        <h2>Receive NIGHT</h2>
+        <p class="help-text">Share this address to receive unshielded NIGHT:</p>
+        <div id="receive-address" class="address-box"></div>
+        <button id="copy-receive-btn" class="btn-secondary">Copy address</button>
+        <p id="copy-confirm" class="success-text hidden">Copied!</p>
+      </section>
+
+      <!-- History Tab -->
+      <section id="view-history" class="tab-view hidden">
+        <h2>Transaction History</h2>
+        <div id="history-list">
+          <p class="help-text" id="history-empty">No transactions yet.</p>
+        </div>
+        <p id="history-error" class="error-text hidden"></p>
+      </section>
+
+      <!-- Settings Tab -->
+      <section id="view-settings" class="tab-view hidden">
+        <h2>Settings</h2>
+
+        <div class="settings-section">
+          <h3>Export Seed</h3>
+          <p class="help-text">Reveal your BIP-39 mnemonic phrase for backup.</p>
+          <button id="export-btn" class="btn-secondary">Reveal mnemonic</button>
+          <p id="export-display" class="mnemonic-display hidden"></p>
+          <p id="export-error" class="error-text hidden"></p>
+        </div>
+
+        <hr>
+
+        <div class="settings-section">
+          <h3>DUST Generation</h3>
+          <p class="help-text">Generate DUST from your NIGHT balance to pay for transaction fees.</p>
+          <button id="dust-btn" class="btn-secondary">Generate DUST</button>
+          <p id="dust-status" class="status-text"></p>
+          <p id="dust-result" class="result-text hidden"></p>
+        </div>
+
+        <hr>
+
+        <div class="settings-section">
+          <h3>Import New Seed</h3>
+          <p class="help-text">Replace the current wallet with a new seed.</p>
+          <div class="input-group">
+            <textarea id="reimport-input" rows="3" placeholder="Paste mnemonic or hex seed here..."></textarea>
+          </div>
+          <button id="reimport-btn" class="btn-warning">Import & replace</button>
+          <p id="reimport-error" class="error-text hidden"></p>
+        </div>
+
+        <hr>
+
+        <div class="settings-section">
+          <h3>Danger Zone</h3>
+          <button id="reset-btn" class="btn-danger">Clear wallet & reset</button>
+        </div>
+      </section>
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
