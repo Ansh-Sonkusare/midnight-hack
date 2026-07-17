@@ -6,6 +6,7 @@ function truncateAddress(addr) {
 }
 
 function formatNight(amount) {
+  if (amount == null) return '0';
   amount = BigInt(amount);
   const divisor = 10n ** BigInt(NIGHT_DECIMALS);
   const whole = amount / divisor;
@@ -78,12 +79,15 @@ async function refreshAddress() {
 async function refreshStatus() {
   const res = await sendMessage({ type: 'GET_STATUS' });
   const dot = $('#status-dot');
+  const sync = $('#sync-status');
   if (res.type === 'STATUS' && res.connected) {
     dot.className = 'status-dot connected';
     dot.title = 'Connected';
+    sync.classList.toggle('hidden', res.synced);
   } else {
     dot.className = 'status-dot disconnected';
     dot.title = 'Disconnected';
+    sync.classList.add('hidden');
   }
 }
 
@@ -97,7 +101,7 @@ async function refreshHistory() {
   const list = $('#history-list');
   const err = $('#history-error');
   err.classList.add('hidden');
-  list.innerHTML = '<p class="help-text">Loading...</p>';
+  list.innerHTML = '<p class="help-text">Loading…</p>';
 
   const res = await sendMessage({ type: 'GET_HISTORY', limit: 50 });
   if (res.type === 'HISTORY') {
@@ -225,6 +229,41 @@ $('#import-dev-btn').addEventListener('click', async () => {
 
   btn.disabled = false;
   btn.textContent = 'Use dev seed (pre-funded)';
+
+  if (res.type === 'SEED_IMPORTED') {
+    await checkWallet();
+  } else if (res.type === 'ERROR') {
+    err.textContent = res.message;
+    err.classList.remove('hidden');
+  }
+});
+
+// --- Import from hex seed ---
+$('#seed-import-btn').addEventListener('click', async () => {
+  const input = $('#seed-input').value.trim();
+  const err = $('#seed-import-error');
+  err.classList.add('hidden');
+
+  if (!input) {
+    err.textContent = 'Please enter a 64-character hex seed.';
+    err.classList.remove('hidden');
+    return;
+  }
+
+  if (!/^[0-9a-fA-F]{64}$/.test(input)) {
+    err.textContent = 'Invalid hex seed — must be exactly 64 hex characters (0-9, a-f).';
+    err.classList.remove('hidden');
+    return;
+  }
+
+  const btn = $('#seed-import-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Importing...';
+
+  const res = await sendMessage({ type: 'IMPORT_SEED', seed: input });
+
+  btn.disabled = false;
+  btn.textContent = 'Import from seed';
 
   if (res.type === 'SEED_IMPORTED') {
     await checkWallet();

@@ -21,7 +21,7 @@
 
     <!-- Balance Card -->
     <div id="balance-card">
-      <div class="balance-label">Balance</div>
+      <div class="balance-label">Balance <span id="sync-status" class="sync-status hidden">(syncing…)</span></div>
       <div id="balance-night" class="balance-night">--</div>
       <div class="balance-dust">
         DUST: <span id="balance-dust" class="balance-dust-value">--</span>
@@ -67,12 +67,19 @@
       <div id="import-view-overlay">
         <div class="import-card">
           <h2>Import Wallet</h2>
-          <p class="help-text">Enter your BIP-39 mnemonic (12 or 24 words) or 64-char hex seed to get started.</p>
+          <p class="help-text">Enter your BIP-39 mnemonic (12 or 24 words) to get started.</p>
           <div class="input-group">
-            <textarea id="import-input" rows="3" placeholder="mnemonic or hex seed..."></textarea>
+            <textarea id="import-input" rows="3" placeholder="BIP-39 mnemonic..."></textarea>
           </div>
-          <button id="import-btn" class="btn-primary">Import</button>
+          <button id="import-btn" class="btn-primary">Import from mnemonic</button>
           <p id="import-error" class="error-text hidden"></p>
+          <hr>
+          <div class="input-group">
+            <label>Or import from hex seed directly:</label>
+            <input id="seed-input" type="text" placeholder="64-char hex seed">
+          </div>
+          <button id="seed-import-btn" class="btn-primary">Import from seed</button>
+          <p id="seed-import-error" class="error-text hidden"></p>
           <hr>
           <button id="import-dev-btn" class="btn-secondary">Use dev seed (pre-funded)</button>
         </div>

@@ -1,2 +1,5 @@
 node_modules/
 dist/
+
+# Lace reference clone — full wallet monorepo for architecture reference
+lace/

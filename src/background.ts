@@ -5,6 +5,8 @@ import { WalletManager } from './lib/wallet';
 import { fetchUnshieldedHistory } from './lib/indexer';
 import { CONFIG, DEV_SEED, STORAGE_KEYS, NETWORK_ID } from './lib/config';
 
+const DAPP_PERMISSIONS_KEY = 'dapp_permissions';
+
 type Message =
   | { type: 'GET_STATUS' }
   | { type: 'GET_BALANCE' }
@@ -19,7 +21,18 @@ type Message =
   | { type: 'GET_SHIELDED_ADDRESSES' }
   | { type: 'SIGN_DATA'; data: string }
   | { type: 'BALANCE_TRANSACTION'; tx: string }
-  | { type: 'SUBMIT_TRANSACTION'; tx: string };
+  | { type: 'BALANCE_UNSEALED_TRANSACTION'; tx: string; options?: { ttl?: number } }
+  | { type: 'SUBMIT_TRANSACTION'; tx: string }
+  | { type: 'MAKE_TRANSFER'; outputs: import('./lib/wallet').DesiredOutput[]; options?: { ttl?: number } }
+  | { type: 'MAKE_INTENT'; inputs: import('./lib/wallet').DesiredInput[]; outputs: import('./lib/wallet').DesiredOutput[]; options?: { ttl?: number } }
+  | { type: 'BALANCE_SEALED_TRANSACTION'; tx: string; options?: { ttl?: number } }
+  | { type: 'GET_TX_HISTORY'; page: number; size: number }
+  | { type: 'GET_CONNECTION_STATUS' }
+  | { type: 'CONNECT_DAPP'; origin: string }
+  | { type: 'DISCONNECT_DAPP'; origin: string }
+  | { type: 'LIST_DAPP_PERMISSIONS' }
+  | { type: 'REVOKE_DAPP_PERMISSION'; origin: string }
+  | { type: 'APPROVE_DAPP_ORIGIN'; origin: string };
 
 type Response =
   | { type: 'STATUS'; connected: boolean; synced: boolean; networkId: string }
@@ -36,11 +49,21 @@ type Response =
   | { type: 'SHIELDED_ADDRESSES'; coinPublicKey: string; encryptionPublicKey: string }
   | { type: 'DATA_SIGNED'; signature: string; publicKey: string }
   | { type: 'TX_BALANCED'; tx: string }
-  | { type: 'TX_SUBMITTED'; txHash: string };
+  | { type: 'TX_SUBMITTED'; txHash: string }
+  | { type: 'TX_CREATED'; tx: string }
+  | { type: 'TX_HISTORY'; entries: import('./lib/wallet').HistoryEntry[] }
+  | { type: 'CONNECTION_STATUS'; connected: boolean; synced: boolean; networkId: string }
+  | { type: 'DAPP_CONNECTED'; apiVersion: string }
+  | { type: 'DAPP_DISCONNECTED' }
+  | { type: 'DAPP_PERMISSIONS'; origins: string[] }
+  | { type: 'DAPP_ACCESS_DENIED'; origin: string };
 
 const wallet = new WalletManager();
 
 async function initWalletFromStorage(): Promise<boolean> {
+  // Clear any corrupted tx history from old BigInt storage bug
+  await chrome.storage.local.remove(STORAGE_KEYS.TX_HISTORY);
+
   const result = await chrome.storage.local.get(STORAGE_KEYS.SEED);
   const seed: string | undefined = result[STORAGE_KEYS.SEED];
 
@@ -55,6 +78,25 @@ async function initWalletFromStorage(): Promise<boolean> {
     console.error('Failed to init wallet from storage:', e);
     return false;
   }
+}
+
+async function getApprovedOrigins(): Promise<string[]> {
+  const result = await chrome.storage.local.get(DAPP_PERMISSIONS_KEY);
+  return (result[DAPP_PERMISSIONS_KEY] as string[]) ?? [];
+}
+
+async function approveDAppOrigin(origin: string): Promise<void> {
+  const origins = await getApprovedOrigins();
+  if (!origins.includes(origin)) {
+    origins.push(origin);
+    await chrome.storage.local.set({ [DAPP_PERMISSIONS_KEY]: origins });
+  }
+}
+
+async function revokeDAppPermission(origin: string): Promise<void> {
+  const origins = await getApprovedOrigins();
+  const filtered = origins.filter(o => o !== origin);
+  await chrome.storage.local.set({ [DAPP_PERMISSIONS_KEY]: filtered });
 }
 
 async function handleMessage(msg: Message): Promise<Response> {
@@ -93,6 +135,20 @@ async function handleMessage(msg: Message): Promise<Response> {
       }
       try {
         const txs = await fetchUnshieldedHistory(wallet.address, msg.limit);
+        if (txs.length > 0) return { type: 'HISTORY', txs };
+      } catch {}
+      try {
+        const entries = await wallet.getTxHistory(0, msg.limit ?? 50);
+        const txs = entries.map((e) => {
+          const utxo = e.spentUtxos[0] ?? e.createdUtxos[0];
+          return {
+            hash: e.hash,
+            type: (e.spentUtxos.length > 0 ? 'sent' : 'received') as 'sent' | 'received',
+            amount: utxo?.value?.toString() ?? e.fees?.toString() ?? '0',
+            counterparty: utxo?.owner ?? '',
+            timestamp: e.timestamp.getTime(),
+          };
+        });
         return { type: 'HISTORY', txs };
       } catch (e: any) {
         return { type: 'ERROR', message: e.message ?? 'Failed to fetch history' };
@@ -232,6 +288,19 @@ async function handleMessage(msg: Message): Promise<Response> {
       }
     }
 
+    case 'BALANCE_UNSEALED_TRANSACTION': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
+        const result = await wallet.balanceUnsealedTransaction(msg.tx, ttl ? { ttl } : undefined);
+        return { type: 'TX_BALANCED', tx: result.tx };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Balance failed' };
+      }
+    }
+
     case 'SUBMIT_TRANSACTION': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
@@ -241,6 +310,106 @@ async function handleMessage(msg: Message): Promise<Response> {
         return { type: 'TX_SUBMITTED', txHash };
       } catch (e: any) {
         return { type: 'ERROR', message: e.message ?? 'Submit failed' };
+      }
+    }
+
+    case 'MAKE_TRANSFER': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
+        const result = await wallet.makeTransfer(msg.outputs, ttl ? { ttl } : undefined);
+        return { type: 'TX_CREATED', tx: result.tx };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Transfer failed' };
+      }
+    }
+
+    case 'MAKE_INTENT': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
+        const result = await wallet.makeIntent(msg.inputs, msg.outputs, ttl ? { ttl } : undefined);
+        return { type: 'TX_CREATED', tx: result.tx };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Intent failed' };
+      }
+    }
+
+    case 'BALANCE_SEALED_TRANSACTION': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
+        const result = await wallet.balanceSealedTransaction(msg.tx, ttl ? { ttl } : undefined);
+        return { type: 'TX_BALANCED', tx: result.tx };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Balance failed' };
+      }
+    }
+
+    case 'GET_TX_HISTORY': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const entries = await wallet.getTxHistory(msg.page, msg.size);
+        return { type: 'TX_HISTORY', entries };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Failed to get history' };
+      }
+    }
+
+    case 'GET_CONNECTION_STATUS': {
+      return { type: 'CONNECTION_STATUS', ...wallet.getConnectionStatus() };
+    }
+
+    case 'CONNECT_DAPP': {
+      try {
+        await approveDAppOrigin(msg.origin);
+        return { type: 'DAPP_CONNECTED', apiVersion: '4.0.1' };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Connect failed' };
+      }
+    }
+
+    case 'DISCONNECT_DAPP': {
+      try {
+        await revokeDAppPermission(msg.origin);
+        return { type: 'DAPP_DISCONNECTED' };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Disconnect failed' };
+      }
+    }
+
+    case 'LIST_DAPP_PERMISSIONS': {
+      try {
+        const origins = await getApprovedOrigins();
+        return { type: 'DAPP_PERMISSIONS', origins };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Failed to list permissions' };
+      }
+    }
+
+    case 'REVOKE_DAPP_PERMISSION': {
+      try {
+        await revokeDAppPermission(msg.origin);
+        return { type: 'DAPP_DISCONNECTED' };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Revoke failed' };
+      }
+    }
+
+    case 'APPROVE_DAPP_ORIGIN': {
+      try {
+        await approveDAppOrigin(msg.origin);
+        return { type: 'DAPP_CONNECTED', apiVersion: '4.0.1' };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Approval failed' };
       }
     }
   }

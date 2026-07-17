@@ -17,12 +17,24 @@ const postMessage = (data: any): void => {
   window.postMessage(data, '*');
 };
 
+type ReqFn = (method: string, params?: any[], timeoutMs?: number) => Promise<any>;
+
 class WalletAPI {
-  private req: (method: string, params?: any[]) => Promise<any>;
+  private req: ReqFn;
   private networkId: NetworkId | null = null;
 
-  constructor(requestFn: (method: string, params?: any[]) => Promise<any>) {
+  constructor(requestFn: ReqFn) {
     this.req = requestFn;
+  }
+
+  async state(): Promise<{ address: string; coinPublicKey: string; encryptionPublicKey: string }> {
+    const [addr, shielded] = await Promise.all([this.req('getAddress'), this.req('getShieldedAddresses')]);
+    const nid = await this.getNetworkId();
+    return {
+      address: addr.unshielded,
+      coinPublicKey: parseCoinPublicKeyToHex(shielded.coinPublicKey, nid),
+      encryptionPublicKey: parseEncPublicKeyToHex(shielded.encryptionPublicKey, nid),
+    };
   }
 
   private async getNetworkId(): Promise<NetworkId> {
@@ -33,65 +45,6 @@ class WalletAPI {
     return this.networkId;
   }
 
-  async state(): Promise<{ address: string; coinPublicKey: string; encryptionPublicKey: string }> {
-    const [addr, shielded, networkId] = await Promise.all([
-      this.req('getAddress'),
-      this.req('getShieldedAddresses'),
-      this.getNetworkId(),
-    ]);
-    return {
-      address: addr.unshielded,
-      coinPublicKey: parseCoinPublicKeyToHex(shielded.coinPublicKey, networkId),
-      encryptionPublicKey: parseEncPublicKeyToHex(shielded.encryptionPublicKey, networkId),
-    };
-  }
-
-  async getUnshieldedAddress(): Promise<{ unshieldedAddress: string }> {
-    const r = await this.req('getAddress');
-    return { unshieldedAddress: r.unshielded };
-  }
-
-  async getShieldedAddresses(): Promise<{ shieldedAddress: string; shieldedCoinPublicKey: string; shieldedEncryptionPublicKey: string }> {
-    const [shielded, networkId] = await Promise.all([
-      this.req('getShieldedAddresses'),
-      this.getNetworkId(),
-    ]);
-    return {
-      shieldedAddress: shielded.coinPublicKey,
-      shieldedCoinPublicKey: parseCoinPublicKeyToHex(shielded.coinPublicKey, networkId),
-      shieldedEncryptionPublicKey: parseEncPublicKeyToHex(shielded.encryptionPublicKey, networkId),
-    };
-  }
-
-  async getUnshieldedBalances(): Promise<{ NIGHT: bigint; DUST: bigint }> {
-    const r = await this.req('getBalance');
-    return { NIGHT: BigInt(r.night), DUST: BigInt(r.dust) };
-  }
-
-  async getShieldedBalances(): Promise<Record<string, never>> {
-    return {};
-  }
-
-  async getDustBalance(): Promise<{ balance: string; cap: string }> {
-    const r = await this.req('getBalance');
-    return { balance: r.dust, cap: r.dust };
-  }
-
-  async getConfiguration(): Promise<any> {
-    return this.req('getConfiguration');
-  }
-
-  async serviceUriConfig(): Promise<{ proofServerUri: string; indexerUri: string; indexerWsUri: string; nodeUri: string; networkId: string }> {
-    const config = await this.req('getConfiguration');
-    return {
-      proofServerUri: config.proverServerUri || '',
-      indexerUri: config.indexerUri || '',
-      indexerWsUri: config.indexerWsUri || '',
-      nodeUri: config.substrateNodeUri || '',
-      networkId: config.networkId || '',
-    };
-  }
-
   private toHex(data: any): string {
     if (typeof data === 'string') return data;
     if (data instanceof Uint8Array) return Buffer.from(data).toString('hex');
@@ -99,46 +52,158 @@ class WalletAPI {
     return String(data);
   }
 
-  async balanceTransaction(tx: string): Promise<{ tx: string }> {
-    const result = await this.req('balanceTransaction', [tx]);
-    return { tx: this.toHex(result.tx) };
+  // -- Balance & Address --
+
+  async getUnshieldedBalances(): Promise<Record<string, bigint>> {
+    const r = await this.req('getBalance');
+    return { NIGHT: BigInt(r.night), DUST: BigInt(r.dust) };
   }
 
-  async balanceUnsealedTransaction(tx: string): Promise<{ tx: string }> {
-    const result = await this.req('balanceTransaction', [tx]);
-    return { tx: this.toHex(result.tx) };
+  async getShieldedBalances(): Promise<Record<string, bigint>> {
+    return {};
   }
 
-  async submitTransaction(tx: string): Promise<void> {
-    const result = await this.req('submitTransaction', [tx]);
-    return result;
+  async getDustBalance(): Promise<{ cap: bigint; balance: bigint }> {
+    const r = await this.req('getBalance');
+    return { cap: BigInt(r.dust), balance: BigInt(r.dust) };
   }
 
-  async signData(data: string, options?: { encoding?: string }): Promise<any> {
-    return this.req('signData', [data, options]);
+  async getUnshieldedAddress(): Promise<{ unshieldedAddress: string }> {
+    const r = await this.req('getAddress');
+    return { unshieldedAddress: r.unshielded };
   }
 
-  async request(args: { method: string; params?: any }): Promise<any> {
-    return this.req(args.method, args.params ? [args.params] : []);
+  async getShieldedAddresses(): Promise<{
+    shieldedAddress: string;
+    shieldedCoinPublicKey: string;
+    shieldedEncryptionPublicKey: string;
+  }> {
+    const [shielded, nid] = await Promise.all([this.req('getShieldedAddresses'), this.getNetworkId()]);
+    return {
+      shieldedAddress: shielded.coinPublicKey,
+      shieldedCoinPublicKey: parseCoinPublicKeyToHex(shielded.coinPublicKey, nid),
+      shieldedEncryptionPublicKey: parseEncPublicKeyToHex(shielded.encryptionPublicKey, nid),
+    };
+  }
+
+  // -- Configuration --
+
+  async getConfiguration(): Promise<{
+    networkId: string;
+    indexerUri: string;
+    indexerWsUri: string;
+    proverServerUri: string;
+    substrateNodeUri: string;
+  }> {
+    return this.req('getConfiguration');
+  }
+
+  async serviceUriConfig(): Promise<{
+    proofServerUri: string;
+    indexerUri: string;
+    indexerWsUri: string;
+    nodeUri: string;
+    networkId: string;
+  }> {
+    const config = await this.req('getConfiguration');
+    return {
+      proofServerUri: config.proverServerUri ?? '',
+      indexerUri: config.indexerUri ?? '',
+      indexerWsUri: config.indexerWsUri ?? '',
+      nodeUri: config.substrateNodeUri ?? '',
+      networkId: config.networkId ?? '',
+    };
   }
 
   async getProvingProvider(zkConfigProvider: any): Promise<any> {
     const config = await this.req('getConfiguration');
-    const proofServerUri = config.proverServerUri || '';
-    return httpClientProvingProvider(proofServerUri, zkConfigProvider);
+    return httpClientProvingProvider(config.proverServerUri ?? '', zkConfigProvider);
+  }
+
+  // -- Transaction Methods --
+
+  async balanceTransaction(tx: string): Promise<{ tx: string }> {
+    return this.req('balanceTransaction', [tx]);
+  }
+
+  async balanceUnsealedTransaction(tx: string, _options?: any): Promise<{ tx: string }> {
+    const result = await this.req('balanceUnsealedTransaction', [tx, _options]);
+    return { tx: this.toHex(result.tx) };
+  }
+
+  async balanceSealedTransaction(tx: string, _options?: any): Promise<{ tx: string }> {
+    const result = await this.req('balanceSealedTransaction', [tx, _options]);
+    return { tx: this.toHex(result.tx) };
+  }
+
+  async makeTransfer(
+    outputs: Array<{ kind: 'shielded' | 'unshielded'; type: string; recipient: string; value: bigint }>,
+    options?: { ttl?: number },
+  ): Promise<{ tx: string }> {
+    const result = await this.req('makeTransfer', [outputs, options]);
+    return { tx: this.toHex(result.tx) };
+  }
+
+  async makeIntent(
+    inputs: Array<{ kind: 'shielded' | 'unshielded'; type: string; value: bigint }>,
+    outputs: Array<{ kind: 'shielded' | 'unshielded'; type: string; recipient: string; value: bigint }>,
+    options: { ttl?: number },
+  ): Promise<{ tx: string }> {
+    const result = await this.req('makeIntent', [inputs, outputs, options]);
+    return { tx: this.toHex(result.tx) };
+  }
+
+  async submitTransaction(tx: string): Promise<void> {
+    await this.req('submitTransaction', [tx], 120_000);
+  }
+
+  // -- Signing --
+
+  async signData(data: string, _options?: { encoding?: string }): Promise<any> {
+    return this.req('signData', [data, _options]);
+  }
+
+  // -- History & Status --
+
+  async getTxHistory(page: number, size: number): Promise<
+    Array<{
+      hash: string;
+      timestamp: Date;
+      status: string;
+      fees: bigint | null;
+    }>
+  > {
+    return this.req('getTxHistory', [page, size]);
+  }
+
+  async getConnectionStatus(): Promise<{ connected: boolean; synced: boolean; networkId: string }> {
+    return this.req('getConnectionStatus');
+  }
+
+  async hintUsage(_methodNames: string[]): Promise<void> {
+    // noop — feature hinting not yet implemented
   }
 
   async disconnect(): Promise<void> {
-    await this.req('disconnect');
+    await this.req('disconnectDApp', [window.location.origin]);
+  }
+
+  // -- Generic Request (EIP-1193 style) --
+
+  async request(args: { method: string; params?: any }): Promise<any> {
+    return this.req(args.method, args.params ? [args.params] : []);
   }
 }
 
 class WalletProvider {
-  name = 'Midnight Wallet';
-  apiVersion = '1.0.0';
+  readonly name = 'Midnight Wallet';
+  readonly walletName = 'midnight-wallet';
+  readonly apiVersion = '4.0.1';
+  readonly rdns = 'com.midnight.wallet';
+  readonly icon = '';
+
   private pending = new Map<string, PendingRequest>();
   private idCounter = 0;
-  private apiInstance: WalletAPI | null = null;
   private listener: ((event: MessageEvent) => void) | null = null;
 
   constructor() {
@@ -172,17 +237,17 @@ class WalletProvider {
     });
   }
 
-  enable = async (_network?: string): Promise<WalletAPI> => {
+  connect = async (_networkId?: string): Promise<WalletAPI> => {
     const status = await this.sendRequest('getStatus');
     if (!status.connected) {
       throw new Error('Wallet not initialized. Open the extension popup to set up your wallet.');
     }
-    this.apiInstance = new WalletAPI((method, params) => this.sendRequest(method, params));
-    return this.apiInstance;
+    await this.sendRequest('connectDApp', [window.location.origin]);
+    return new WalletAPI((method, params, timeoutMs) => this.sendRequest(method, params, timeoutMs));
   };
 
-  connect = async (networkId?: string): Promise<WalletAPI> => {
-    return this.enable(networkId);
+  enable = async (_networkId?: string): Promise<WalletAPI> => {
+    return this.connect(_networkId);
   };
 
   destroy(): void {
@@ -202,10 +267,9 @@ function inject(): void {
     if (!win.midnight) {
       win.midnight = {};
     }
-    const midnight = win.midnight;
-    if (midnight[WALLET_ID]) return;
+    if (win.midnight[WALLET_ID]) return;
     const provider = new WalletProvider();
-    Object.defineProperty(midnight, WALLET_ID, {
+    Object.defineProperty(win.midnight, WALLET_ID, {
       get: () => provider,
       configurable: false,
       enumerable: true,

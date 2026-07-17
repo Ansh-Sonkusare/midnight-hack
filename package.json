@@ -6,11 +6,11 @@
   "scripts": {
     "build:bg": "vite build",
     "build:inpage": "vite build --config vite.inpage.config.ts",
-    "build": "npm run build:bg && npm run build:inpage && rm -rf dist/popup && cp -r src/popup dist/popup && cp manifest.json dist/manifest.json",
+    "build": "npm run build:bg && npm run build:inpage && rm -rf dist/popup && cp -r src/popup dist/popup && cp -r src/icons dist/icons && cp manifest.json dist/manifest.json",
     "dev": "node scripts/dev.js"
   },
   "dependencies": {
-    "@midnight-ntwrk/ledger-v8": "8.0.3",
+    "@midnight-ntwrk/ledger-v8": "^8.1.0",
     "@midnight-ntwrk/midnight-js-http-client-proof-provider": "^4.1.1",
     "@midnight-ntwrk/midnight-js-network-id": "4.1.1",
     "@midnight-ntwrk/midnight-js-types": "4.1.1",

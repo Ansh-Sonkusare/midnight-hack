@@ -24,8 +24,16 @@ const METHOD_MAP: Record<string, string> = {
   getShieldedAddresses: 'GET_SHIELDED_ADDRESSES',
   signData: 'SIGN_DATA',
   balanceTransaction: 'BALANCE_TRANSACTION',
-  balanceUnsealedTransaction: 'BALANCE_TRANSACTION',
+  balanceUnsealedTransaction: 'BALANCE_UNSEALED_TRANSACTION',
+  balanceSealedTransaction: 'BALANCE_SEALED_TRANSACTION',
   submitTransaction: 'SUBMIT_TRANSACTION',
+  getTxHistory: 'GET_TX_HISTORY',
+  getConnectionStatus: 'GET_CONNECTION_STATUS',
+  connectDApp: 'CONNECT_DAPP',
+  disconnectDApp: 'DISCONNECT_DAPP',
+  listDAppPermissions: 'LIST_DAPP_PERMISSIONS',
+  revokeDAppPermission: 'REVOKE_DAPP_PERMISSION',
+  approveDAppOrigin: 'APPROVE_DAPP_ORIGIN',
 };
 
 window.addEventListener('message', async (event) => {
@@ -54,6 +62,27 @@ window.addEventListener('message', async (event) => {
     bgMsg.data = params[0];
   } else if ((bgMethod === 'BALANCE_TRANSACTION' || bgMethod === 'SUBMIT_TRANSACTION') && params?.[0]) {
     bgMsg.tx = params[0];
+  } else if (bgMethod === 'MAKE_TRANSFER' && params?.[0]) {
+    bgMsg.outputs = params[0];
+    if (params?.[1]) bgMsg.options = params[1];
+  } else if (bgMethod === 'MAKE_INTENT' && params?.[0]) {
+    bgMsg.inputs = params[0];
+    bgMsg.outputs = params[1];
+    if (params?.[2]) bgMsg.options = params[2];
+  } else if ((bgMethod === 'BALANCE_UNSEALED_TRANSACTION' || bgMethod === 'BALANCE_SEALED_TRANSACTION') && params?.[0]) {
+    bgMsg.tx = params[0];
+    if (params?.[1]) bgMsg.options = params[1];
+  } else if (bgMethod === 'GET_TX_HISTORY') {
+    bgMsg.page = params?.[0] ?? 0;
+    bgMsg.size = params?.[1] ?? 10;
+  } else if (
+    (bgMethod === 'CONNECT_DAPP' ||
+      bgMethod === 'DISCONNECT_DAPP' ||
+      bgMethod === 'REVOKE_DAPP_PERMISSION' ||
+      bgMethod === 'APPROVE_DAPP_ORIGIN') &&
+    params?.[0]
+  ) {
+    bgMsg.origin = params[0];
   }
 
   try {

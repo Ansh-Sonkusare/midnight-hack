@@ -6,7 +6,9 @@ export async function fetchUnshieldedHistory(
   limit: number = 50,
 ): Promise<TxRecord[]> {
   const stored = await chrome.storage.local.get(STORAGE_KEYS.TX_HISTORY);
-  const txs: TxRecord[] = stored[STORAGE_KEYS.TX_HISTORY] ?? [];
+  const txs: TxRecord[] = (stored[STORAGE_KEYS.TX_HISTORY] ?? []).filter(
+    (tx: any) => tx != null && typeof tx.amount === 'string',
+  );
 
   try {
     const data = await queryLatestTransactions(address);
@@ -79,6 +81,30 @@ function mergeTransactions(
   return merged;
 }
 
+async function queryBlockTransactions(
+  height: number,
+): Promise<IndexerTx[]> {
+  const res = await fetch(CONFIG.indexer, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query: BLOCK_TRANSACTIONS_QUERY,
+      variables: { height },
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Indexer request failed: ${res.statusText}`);
+  }
+
+  const json = await res.json();
+  if (json.errors) {
+    return [];
+  }
+
+  return json.data?.block?.transactions ?? [];
+}
+
 async function queryLatestTransactions(
   address: string,
 ): Promise<TxRecord[]> {
@@ -102,54 +128,47 @@ async function queryLatestTransactions(
     return [];
   }
 
-  const txRes = await fetch(CONFIG.indexer, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      query: BLOCK_TRANSACTIONS_QUERY,
-      variables: { height: latestHeight },
-    }),
-  });
+  const start = Math.max(1, latestHeight - 49);
+  const heights: number[] = [];
+  for (let h = start; h <= latestHeight; h++) heights.push(h);
 
-  if (!txRes.ok) {
-    throw new Error(`Indexer request failed: ${txRes.statusText}`);
-  }
+  const results = await Promise.all(heights.map(queryBlockTransactions));
 
-  const txJson = await txRes.json();
-  if (txJson.errors) {
-    throw new Error(`Indexer error: ${txJson.errors[0].message}`);
-  }
-
-  const txs: IndexerTx[] = txJson.data?.block?.transactions ?? [];
   const normalizedAddr = normalizeAddress(address);
   const records: TxRecord[] = [];
+  const seenHashes = new Set<string>();
 
-  for (const tx of txs) {
-    const incoming = tx.unshieldedCreatedOutputs?.find(
-      (o) => normalizeAddress(o.owner) === normalizedAddr,
-    );
-    const outgoing = tx.unshieldedSpentOutputs?.find(
-      (o) => normalizeAddress(o.owner) === normalizedAddr,
-    );
+  for (const txs of results) {
+    for (const tx of txs) {
+      if (seenHashes.has(tx.hash)) continue;
+      seenHashes.add(tx.hash);
 
-    if (incoming) {
-      records.push({
-        hash: tx.hash,
-        type: 'received',
-        amount: BigInt(incoming.value),
-        counterparty: incoming.owner,
-        timestamp: Date.now(),
-      });
-    }
+      const incoming = tx.unshieldedCreatedOutputs?.find(
+        (o) => normalizeAddress(o.owner) === normalizedAddr,
+      );
+      const outgoing = tx.unshieldedSpentOutputs?.find(
+        (o) => normalizeAddress(o.owner) === normalizedAddr,
+      );
 
-    if (outgoing) {
-      records.push({
-        hash: tx.hash,
-        type: 'sent',
-        amount: BigInt(outgoing.value),
-        counterparty: outgoing.owner,
-        timestamp: Date.now(),
-      });
+      if (incoming) {
+        records.push({
+          hash: tx.hash,
+          type: 'received',
+          amount: incoming.value,
+          counterparty: incoming.owner,
+          timestamp: Date.now(),
+        });
+      }
+
+      if (outgoing) {
+        records.push({
+          hash: tx.hash,
+          type: 'sent',
+          amount: outgoing.value,
+          counterparty: outgoing.owner,
+          timestamp: Date.now(),
+        });
+      }
     }
   }
 

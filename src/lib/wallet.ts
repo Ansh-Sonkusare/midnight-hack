@@ -12,7 +12,7 @@ import {
   PublicKey,
   UnshieldedWallet,
 } from '@midnight-ntwrk/wallet-sdk-unshielded-wallet';
-import { UnshieldedAddress, MidnightBech32m } from '@midnight-ntwrk/wallet-sdk-address-format';
+import { UnshieldedAddress, MidnightBech32m, ShieldedAddress } from '@midnight-ntwrk/wallet-sdk-address-format';
 import { CONFIG, NETWORK_ID } from './config';
 
 function hexToBytes(hex: string): Uint8Array {
@@ -42,9 +42,37 @@ export interface WalletState {
 export interface TxRecord {
   hash: string;
   type: 'sent' | 'received';
-  amount: bigint;
+  amount: string;
   counterparty: string;
   timestamp: number;
+}
+
+export interface DesiredOutput {
+  kind: 'shielded' | 'unshielded';
+  type: string;
+  recipient: string;
+  value: bigint;
+}
+
+export interface DesiredInput {
+  kind: 'shielded' | 'unshielded';
+  type: string;
+  value: bigint;
+}
+
+export interface HistoryEntry {
+  hash: string;
+  timestamp: Date;
+  status: 'SUCCESS' | 'FAILURE' | 'PARTIAL_SUCCESS';
+  fees: bigint | null;
+  createdUtxos: Array<{ value: bigint; owner: string; tokenType: string }>;
+  spentUtxos: Array<{ value: bigint; owner: string; tokenType: string }>;
+}
+
+export interface ConnectionStatus {
+  connected: boolean;
+  synced: boolean;
+  networkId: string;
 }
 
 export class WalletManager {
@@ -129,7 +157,7 @@ export class WalletManager {
       provingServerUrl: new URL(CONFIG.proofServer),
       relayURL: new URL(CONFIG.node.replace(/^http/, 'ws')),
       costParameters: {
-        additionalFeeOverhead: 300_000_000_000_000n,
+        additionalFeeOverhead: 10_000n,
         feeBlocksMargin: 5,
       },
       txHistoryStorage: new InMemoryTransactionHistoryStorage(),
@@ -184,7 +212,7 @@ export class WalletManager {
     };
   }
 
-  async generateDust(): Promise<bigint> {
+  private async ensureDustSetup(): Promise<void> {
     if (!this.facade || !this.keystore || !this.shieldedSecretKeys || !this.dustSecretKey) {
       throw new Error('Wallet not initialized');
     }
@@ -193,16 +221,16 @@ export class WalletManager {
       this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
     );
 
-    const currentDust = state.dust.balance(new Date());
-    if (currentDust > 0n) {
-      return currentDust;
-    }
+    const registered = state.unshielded.availableCoins.some(
+      (c: any) => c.meta?.registeredForDustGeneration,
+    );
+    if (registered) return;
 
     const unregistered = state.unshielded.availableCoins.filter(
       (c: any) => !c.meta?.registeredForDustGeneration,
     );
     if (unregistered.length === 0) {
-      throw new Error('No unregistered NIGHT UTXOs available for DUST generation');
+      throw new Error('No NIGHT UTXOs available for DUST generation');
     }
 
     const recipe = await this.facade.registerNightUtxosForDustGeneration(
@@ -211,8 +239,16 @@ export class WalletManager {
       (p) => this.keystore!.signData(p),
     );
     await this.facade.submitTransaction(await this.facade.finalizeRecipe(recipe));
+  }
 
-    const newState = await Rx.firstValueFrom(
+  async generateDust(): Promise<bigint> {
+    if (!this.facade || !this.keystore || !this.shieldedSecretKeys || !this.dustSecretKey) {
+      throw new Error('Wallet not initialized');
+    }
+
+    await this.ensureDustSetup();
+
+    const state = await Rx.firstValueFrom(
       this.facade.state().pipe(
         Rx.throttleTime(5000),
         Rx.filter((s: any) => s.isSynced),
@@ -220,7 +256,7 @@ export class WalletManager {
       ),
     );
 
-    return newState.dust.balance(new Date());
+    return state.dust.balance(new Date());
   }
 
   async sendNight(toAddress: string, amount: bigint): Promise<string> {
@@ -269,42 +305,78 @@ export class WalletManager {
   }
 
   async balanceTransaction(tx: string | Uint8Array): Promise<string> {
-    if (!this.facade || !this.shieldedSecretKeys || !this.dustSecretKey) {
+    if (!this.facade || !this.keystore || !this.shieldedSecretKeys || !this.dustSecretKey) {
       throw new Error('Wallet not initialized');
     }
+
+    try { await this.ensureDustSetup(); } catch {}
+
     const bytes = typeof tx === 'string' ? hexToBytes(tx) : tx;
-    console.log(`[balanceTransaction] raw bytes (first 200): ${bytesToHex(bytes.slice(0, 100))}`);
     const ttl = new Date(Date.now() + 3_600_000);
-    for (const [label, sig, proof, bind] of [
-      ['finalized', 'signature', 'proof', 'binding'],
-      ['unbound', 'signature', 'proof', 'no-binding'],
-      ['unproven', 'signature', 'pre-proof', 'no-binding'],
-    ] as [string, string, string, string][]) {
+    const sk = { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey };
+
+    const signatures = ['signature', 'no-signature'] as const;
+    const proofs = ['proof', 'pre-proof', 'no-proof'] as const;
+    const bindings = ['binding', 'pre-binding', 'no-binding'] as const;
+    const combos: [string, string, string][] = [];
+    for (const sig of signatures) {
+      for (const proof of proofs) {
+        for (const bind of bindings) {
+          combos.push([sig, proof, bind]);
+        }
+      }
+    }
+
+    let lastErr: string = '';
+    for (const [sig, proof, bind] of combos) {
       let d: any;
       try {
         d = ledger.Transaction.deserialize(sig, proof, bind, bytes);
-      } catch (e: any) {
-        console.log(`[balanceTransaction] ${label} deserialize fail: ${e.message ?? e}`);
+      } catch {
         continue;
       }
-      try {
-        if (label === 'finalized') {
-          const r = await this.facade.balanceFinalizedTransaction(
-            d, { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey },
-            { ttl, tokenKindsToBalance: 'all' },
-          );
-          return bytesToHex((await this.facade.finalizeRecipe(r)).serialize());
+
+      const tries: Array<() => Promise<any>> = [];
+      const optsList: any[] = [
+        { ttl, tokenKindsToBalance: 'all' },
+        { ttl },
+        { ttl, tokenKindsToBalance: [ledger.unshieldedToken().raw] },
+      ];
+      if (proof === 'proof' && bind === 'binding') {
+        for (const o of optsList) tries.push(() => this.facade!.balanceFinalizedTransaction(d, sk, o));
+      }
+      if (proof === 'proof') {
+        for (const o of optsList) tries.push(() => this.facade!.balanceUnboundTransaction(d, sk, o));
+      }
+      if (proof === 'pre-proof' || proof === 'no-proof') {
+        for (const o of optsList) tries.push(() => this.facade!.balanceUnprovenTransaction(d, sk, o));
+      }
+
+      for (const balance of tries) {
+        try {
+          const r = await balance();
+          const signed = await this.facade.signRecipe(r, (p) => this.keystore!.signData(p));
+          return bytesToHex((await this.facade.finalizeRecipe(signed)).serialize());
+        } catch (e: any) {
+          lastErr = `[${sig},${proof},${bind}] bal: ${e?.message ?? e}`;
+          if (e?.message?.includes('No balancing') || e?.message?.includes('Insufficient Funds')) {
+            if (bind === 'binding' || (!('bind' in d) && proof === 'proof')) {
+              return bytesToHex(d.serialize());
+            }
+            if (typeof d.bind === 'function') {
+              try { return bytesToHex(d.bind().serialize()); } catch (e2: any) { lastErr += ` | bind: ${e2.message}`; }
+            }
+            try {
+              const r = { type: 'UNPROVEN_TRANSACTION', transaction: d } as any;
+              const signed = await this.facade.signRecipe(r, (p) => this.keystore!.signData(p));
+              return bytesToHex((await this.facade.finalizeRecipe(signed)).serialize());
+            } catch (e3: any) { lastErr += ` | prove: ${e3.message}`; }
+          }
         }
-        const r = await this.facade.balanceUnboundTransaction(
-          d, { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey },
-          { ttl, tokenKindsToBalance: 'all' },
-        );
-        return bytesToHex((await this.facade.finalizeRecipe(r)).serialize());
-      } catch (e: any) {
-        console.log(`[balanceTransaction] ${label} balance fail: ${e.message ?? e}`);
       }
     }
-    throw new Error('Could not deserialize or balance transaction with any known type');
+
+    throw new Error(`Could not deserialize or balance transaction with any known type. Last attempt: ${lastErr}`);
   }
 
   async submitTransaction(tx: string | Uint8Array): Promise<string> {
@@ -318,6 +390,325 @@ export class WalletManager {
     if (!this.keystore) throw new Error('Wallet not initialized');
     const signature = this.keystore.signData(data);
     return bytesToHex(new Uint8Array(signature));
+  }
+
+  async makeTransfer(
+    desiredOutputs: DesiredOutput[],
+    options?: { ttl?: Date },
+  ): Promise<{ tx: string }> {
+    if (!this.facade || !this.keystore || !this.shieldedSecretKeys || !this.dustSecretKey) {
+      throw new Error('Wallet not initialized');
+    }
+
+    const ttl = options?.ttl ?? new Date(Date.now() + 3_600_000);
+    let state = await Rx.firstValueFrom(
+      this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
+    );
+
+    if (state.dust.balance(new Date()) === 0n) {
+      await this.generateDust();
+      state = await Rx.firstValueFrom(
+        this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
+      );
+    }
+
+    const unshieldedOutputs = desiredOutputs.filter(o => o.kind === 'unshielded');
+    const shieldedOutputs = desiredOutputs.filter(o => o.kind === 'shielded');
+
+    const recipe = await this.facade.transferTransaction(
+      [
+        ...(unshieldedOutputs.length > 0
+          ? [
+              {
+                type: 'unshielded' as const,
+                outputs: unshieldedOutputs.map(o => ({
+                  type: o.type,
+                  receiverAddress: UnshieldedAddress.codec.decode(
+                    NETWORK_ID,
+                    MidnightBech32m.parse(o.recipient),
+                  ),
+                  amount: o.value,
+                })),
+              },
+            ]
+          : []),
+        ...(shieldedOutputs.length > 0
+          ? [
+              {
+                type: 'shielded' as const,
+                outputs: shieldedOutputs.map(o => ({
+                  type: o.type,
+                  receiverAddress: ShieldedAddress.codec.decode(
+                    NETWORK_ID,
+                    MidnightBech32m.parse(o.recipient),
+                  ),
+                  amount: o.value,
+                })),
+              },
+            ]
+          : []),
+      ],
+      { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey },
+      { ttl, payFees: true },
+    );
+
+    const signedRecipe = await this.facade.signRecipe(recipe, (p) =>
+      this.keystore!.signData(p),
+    );
+
+    const finalizedTx = await this.facade.finalizeRecipe(signedRecipe);
+    return { tx: bytesToHex(finalizedTx.serialize()) };
+  }
+
+  async makeIntent(
+    desiredInputs: DesiredInput[],
+    desiredOutputs: DesiredOutput[],
+    options?: { ttl?: Date },
+  ): Promise<{ tx: string }> {
+    if (!this.facade || !this.keystore || !this.shieldedSecretKeys || !this.dustSecretKey) {
+      throw new Error('Wallet not initialized');
+    }
+
+    const ttl = options?.ttl ?? new Date(Date.now() + 3_600_000);
+    let state = await Rx.firstValueFrom(
+      this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
+    );
+
+    if (state.dust.balance(new Date()) === 0n) {
+      await this.generateDust();
+      state = await Rx.firstValueFrom(
+        this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
+      );
+    }
+
+    const swapInputs: { shielded?: Record<string, bigint>; unshielded?: Record<string, bigint> } =
+      {};
+    const shieldedInputs = desiredInputs.filter(i => i.kind === 'shielded');
+    const unshieldedInputs = desiredInputs.filter(i => i.kind === 'unshielded');
+
+    if (shieldedInputs.length > 0) {
+      swapInputs.shielded = {};
+      for (const i of shieldedInputs) {
+        swapInputs.shielded[i.type] = (swapInputs.shielded[i.type] ?? 0n) + i.value;
+      }
+    }
+    if (unshieldedInputs.length > 0) {
+      swapInputs.unshielded = {};
+      for (const i of unshieldedInputs) {
+        swapInputs.unshielded[i.type] = (swapInputs.unshielded[i.type] ?? 0n) + i.value;
+      }
+    }
+
+    const unshieldedOutputs = desiredOutputs.filter(o => o.kind === 'unshielded');
+    const shieldedOutputs = desiredOutputs.filter(o => o.kind === 'shielded');
+
+    const recipe = await this.facade.initSwap(
+      swapInputs,
+      [
+        ...(unshieldedOutputs.length > 0
+          ? [
+              {
+                type: 'unshielded' as const,
+                outputs: unshieldedOutputs.map(o => ({
+                  type: o.type,
+                  receiverAddress: UnshieldedAddress.codec.decode(
+                    NETWORK_ID,
+                    MidnightBech32m.parse(o.recipient),
+                  ),
+                  amount: o.value,
+                })),
+              },
+            ]
+          : []),
+        ...(shieldedOutputs.length > 0
+          ? [
+              {
+                type: 'shielded' as const,
+                outputs: shieldedOutputs.map(o => ({
+                  type: o.type,
+                  receiverAddress: ShieldedAddress.codec.decode(
+                    NETWORK_ID,
+                    MidnightBech32m.parse(o.recipient),
+                  ),
+                  amount: o.value,
+                })),
+              },
+            ]
+          : []),
+      ],
+      { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey },
+      { ttl, payFees: true },
+    );
+
+    const signedRecipe = await this.facade.signRecipe(recipe, (p) =>
+      this.keystore!.signData(p),
+    );
+
+    const finalizedTx = await this.facade.finalizeRecipe(signedRecipe);
+    return { tx: bytesToHex(finalizedTx.serialize()) };
+  }
+
+  async balanceSealedTransaction(
+    tx: string,
+    options?: { ttl?: Date },
+  ): Promise<{ tx: string }> {
+    if (!this.facade || !this.keystore || !this.shieldedSecretKeys || !this.dustSecretKey) {
+      throw new Error('Wallet not initialized');
+    }
+
+    try { await this.ensureDustSetup(); } catch {}
+
+    const bytes = hexToBytes(tx);
+    const ttl = options?.ttl ?? new Date(Date.now() + 3_600_000);
+    const sk = { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey };
+
+    const optsList: any[] = [
+      { ttl, tokenKindsToBalance: 'all' },
+      { ttl },
+      { ttl, tokenKindsToBalance: [ledger.unshieldedToken().raw] },
+    ];
+
+    for (const [bindMark, balancer] of [
+      ['binding', 'balanceFinalizedTransaction' as const],
+      ['pre-binding', 'balanceUnboundTransaction' as const],
+    ] as const) {
+      let d: any;
+      try {
+        d = ledger.Transaction.deserialize('signature', 'proof', bindMark, bytes);
+      } catch {
+        continue;
+      }
+      for (const opts of optsList) {
+        try {
+          const r = await this.facade[balancer](d, sk, opts);
+          const signed = await this.facade.signRecipe(r, (p) => this.keystore!.signData(p));
+          return { tx: bytesToHex((await this.facade.finalizeRecipe(signed)).serialize()) };
+        } catch (e: any) {
+          if (e?.message?.includes('No balancing transaction was created')) {
+            if (bindMark === 'binding') {
+              return { tx: bytesToHex(d.serialize()) };
+            }
+            if (typeof d.bind === 'function') {
+              return { tx: bytesToHex(d.bind().serialize()) };
+            }
+          }
+        }
+      }
+    }
+
+    throw new Error('Could not deserialize or balance sealed transaction');
+  }
+
+  async balanceUnsealedTransaction(
+    tx: string,
+    options?: { ttl?: Date },
+  ): Promise<{ tx: string }> {
+    if (!this.facade || !this.keystore || !this.shieldedSecretKeys || !this.dustSecretKey) {
+      throw new Error('Wallet not initialized');
+    }
+
+    try { await this.ensureDustSetup(); } catch {}
+
+    const bytes = hexToBytes(tx);
+    const ttl = options?.ttl ?? new Date(Date.now() + 3_600_000);
+    const sk = { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey };
+
+    const signatures = ['signature', 'no-signature'] as const;
+    const proofs = ['proof', 'pre-proof', 'no-proof'] as const;
+    const bindings = ['binding', 'pre-binding', 'no-binding'] as const;
+    const combos: [string, string, string, string][] = [];
+    for (const sig of signatures) {
+      for (const proof of proofs) {
+        for (const bind of bindings) {
+          let balancer: string;
+          if (proof === 'proof' && bind === 'binding') balancer = 'balanceFinalizedTransaction';
+          else if (proof === 'proof') balancer = 'balanceUnboundTransaction';
+          else balancer = 'balanceUnprovenTransaction';
+          combos.push([sig, proof, bind, balancer]);
+        }
+      }
+    }
+
+    let lastErr = '';
+    for (const [sig, proof, bind, balancer] of combos) {
+      let d: any;
+      try {
+        d = ledger.Transaction.deserialize(sig, proof, bind, bytes);
+      } catch {
+        continue;
+      }
+      const optsList: any[] = [
+        { ttl, tokenKindsToBalance: 'all' },
+        { ttl },
+        { ttl, tokenKindsToBalance: [ledger.unshieldedToken().raw] },
+      ];
+      for (const opts of optsList) {
+        try {
+          const r = await this.facade[balancer as keyof typeof this.facade](d as any, sk, opts);
+          const signed = await this.facade.signRecipe(r as any, (p) => this.keystore!.signData(p));
+          const finalizedTx = await this.facade.finalizeRecipe(signed);
+          return { tx: bytesToHex(finalizedTx.serialize()) };
+        } catch (e: any) {
+          lastErr = `[${sig},${proof},${bind}] opts:${JSON.stringify(opts)} bal: ${e?.message ?? e}`;
+          if (e?.message?.includes('No balancing') || e?.message?.includes('Insufficient Funds')) {
+            if (bind === 'binding') {
+              return { tx: bytesToHex(d.serialize()) };
+            }
+            if (typeof d.bind === 'function') {
+              try { return { tx: bytesToHex(d.bind().serialize()) }; } catch (e2: any) { lastErr += ` | bind: ${e2.message}`; }
+            }
+            try {
+              const r = { type: 'UNPROVEN_TRANSACTION', transaction: d } as any;
+              const signed = await this.facade.signRecipe(r, (p) => this.keystore!.signData(p));
+              return { tx: bytesToHex((await this.facade.finalizeRecipe(signed)).serialize()) };
+            } catch (e3: any) { lastErr += ` | prove: ${e3.message}`; }
+          }
+        }
+      }
+    }
+
+    throw new Error(`Could not deserialize or balance transaction with any known type. Last attempt: ${lastErr}`);
+  }
+
+  async getTxHistory(page: number, size: number): Promise<HistoryEntry[]> {
+    if (!this.facade) throw new Error('Wallet not initialized');
+
+    const state = await Rx.firstValueFrom(
+      this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
+    );
+
+    const all: HistoryEntry[] = [];
+    const iterator = state.unshielded.transactionHistory.getAll();
+    for await (const entry of iterator) {
+      all.push({
+        hash: entry.hash,
+        timestamp: entry.timestamp,
+        status: entry.status,
+        fees: entry.fees,
+        createdUtxos: entry.createdUtxos.map(u => ({
+          value: u.value,
+          owner: u.owner,
+          tokenType: u.tokenType,
+        })),
+        spentUtxos: entry.spentUtxos.map(u => ({
+          value: u.value,
+          owner: u.owner,
+          tokenType: u.tokenType,
+        })),
+      });
+    }
+
+    all.sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime());
+    const start = page * size;
+    return all.slice(start, start + size);
+  }
+
+  getConnectionStatus(): ConnectionStatus {
+    return {
+      connected: this.isInitialized,
+      synced: this.isInitialized,
+      networkId: NETWORK_ID,
+    };
   }
 
   async destroy(): Promise<void> {

@@ -88,6 +88,17 @@ code, .mono {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
 
+.sync-status {
+  font-size: 8px; color: var(--accent); text-transform: none;
+  letter-spacing: 0;
+  animation: pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 0.5; }
+  50% { opacity: 1; }
+}
+
 .balance-night {
   font-size: 28px; font-weight: 500; line-height: 1.2;
   font-variant-numeric: tabular-nums; letter-spacing: -0.5px;
