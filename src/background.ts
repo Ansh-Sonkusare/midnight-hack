@@ -3,7 +3,7 @@ globalThis.Buffer = Buffer;
 
 import { WalletManager } from './lib/wallet';
 import { fetchUnshieldedHistory } from './lib/indexer';
-import { DEV_SEED, STORAGE_KEYS } from './lib/config';
+import { CONFIG, DEV_SEED, STORAGE_KEYS, NETWORK_ID } from './lib/config';
 
 type Message =
   | { type: 'GET_STATUS' }
@@ -14,7 +14,12 @@ type Message =
   | { type: 'GENERATE_DUST' }
   | { type: 'IMPORT_SEED'; seed: string }
   | { type: 'EXPORT_SEED' }
-  | { type: 'RESET_WALLET' };
+  | { type: 'RESET_WALLET' }
+  | { type: 'GET_CONFIGURATION' }
+  | { type: 'GET_SHIELDED_ADDRESSES' }
+  | { type: 'SIGN_DATA'; data: string }
+  | { type: 'BALANCE_TRANSACTION'; tx: string }
+  | { type: 'SUBMIT_TRANSACTION'; tx: string };
 
 type Response =
   | { type: 'STATUS'; connected: boolean; synced: boolean; networkId: string }
@@ -26,7 +31,12 @@ type Response =
   | { type: 'SEED_EXPORTED'; mnemonic: string }
   | { type: 'SEED_IMPORTED' }
   | { type: 'WALLET_RESET' }
-  | { type: 'ERROR'; message: string };
+  | { type: 'ERROR'; message: string }
+  | { type: 'CONFIGURATION'; networkId: string; indexerUri: string; indexerWsUri: string; proverServerUri: string; substrateNodeUri: string }
+  | { type: 'SHIELDED_ADDRESSES'; coinPublicKey: string; encryptionPublicKey: string }
+  | { type: 'DATA_SIGNED'; signature: string; publicKey: string }
+  | { type: 'TX_BALANCED'; tx: string }
+  | { type: 'TX_SUBMITTED'; txHash: string };
 
 const wallet = new WalletManager();
 
@@ -171,10 +181,75 @@ async function handleMessage(msg: Message): Promise<Response> {
       await chrome.storage.local.remove([STORAGE_KEYS.SEED, STORAGE_KEYS.MNEMONIC, STORAGE_KEYS.TX_HISTORY]);
       return { type: 'WALLET_RESET' };
     }
+
+    case 'GET_CONFIGURATION': {
+      return {
+        type: 'CONFIGURATION',
+        networkId: NETWORK_ID,
+        indexerUri: CONFIG.indexer,
+        indexerWsUri: CONFIG.indexerWS,
+        proverServerUri: CONFIG.proofServer,
+        substrateNodeUri: CONFIG.node,
+      };
+    }
+
+    case 'GET_SHIELDED_ADDRESSES': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      return {
+        type: 'SHIELDED_ADDRESSES',
+        coinPublicKey: wallet.shieldedCoinPublicKey,
+        encryptionPublicKey: wallet.shieldedEncryptionPublicKey,
+      };
+    }
+
+    case 'SIGN_DATA': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const signature = await wallet.signData(Buffer.from(msg.data, 'utf-8'));
+        return {
+          type: 'DATA_SIGNED',
+          signature,
+          publicKey: wallet.address,
+        };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Signing failed' };
+      }
+    }
+
+    case 'BALANCE_TRANSACTION': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const tx = await wallet.balanceTransaction(msg.tx);
+        return { type: 'TX_BALANCED', tx };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Balance failed' };
+      }
+    }
+
+    case 'SUBMIT_TRANSACTION': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const txHash = await wallet.submitTransaction(msg.tx);
+        return { type: 'TX_SUBMITTED', txHash };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Submit failed' };
+      }
+    }
   }
 }
 
 initWalletFromStorage();
+
+chrome.alarms.create('keepAlive', { periodInMinutes: 0.4 });
+chrome.alarms.onAlarm.addListener(() => {});
 
 chrome.runtime.onStartup.addListener(async () => {
   await initWalletFromStorage();

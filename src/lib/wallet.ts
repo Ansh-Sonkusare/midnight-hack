@@ -63,6 +63,16 @@ export class WalletManager {
     return this.keystore.getBech32Address().asString();
   }
 
+  get shieldedCoinPublicKey(): string {
+    if (!this.shieldedSecretKeys) return '';
+    return this.shieldedSecretKeys.coinPublicKey;
+  }
+
+  get shieldedEncryptionPublicKey(): string {
+    if (!this.shieldedSecretKeys) return '';
+    return this.shieldedSecretKeys.encryptionPublicKey;
+  }
+
   static isValidMnemonic(mnemonic: string): boolean {
     const words = mnemonic.trim().split(/\s+/);
     const wordCount = words.length;
@@ -256,6 +266,38 @@ export class WalletManager {
 
     const finalizedTx = await this.facade.finalizeRecipe(signedRecipe);
     return await this.facade.submitTransaction(finalizedTx);
+  }
+
+  async balanceTransaction(tx: string | Uint8Array): Promise<string> {
+    if (!this.facade || !this.shieldedSecretKeys || !this.dustSecretKey) {
+      throw new Error('Wallet not initialized');
+    }
+    const bytes = typeof tx === 'string' ? hexToBytes(tx) : tx;
+    const deserialized = ledger.Transaction.deserialize('signature', 'proof', 'binding', bytes);
+    const ttl = new Date(Date.now() + 3_600_000);
+    const recipe = await this.facade.balanceFinalizedTransaction(
+      deserialized,
+      {
+        shieldedSecretKeys: this.shieldedSecretKeys,
+        dustSecretKey: this.dustSecretKey,
+      },
+      { ttl, tokenKindsToBalance: 'all' },
+    );
+    const finalized = await this.facade.finalizeRecipe(recipe);
+    return bytesToHex(finalized.serialize());
+  }
+
+  async submitTransaction(tx: string | Uint8Array): Promise<string> {
+    if (!this.facade) throw new Error('Wallet not initialized');
+    const bytes = typeof tx === 'string' ? hexToBytes(tx) : tx;
+    const deserialized = ledger.Transaction.deserialize('signature', 'proof', 'binding', bytes);
+    return this.facade.submitTransaction(deserialized);
+  }
+
+  async signData(data: Uint8Array): Promise<string> {
+    if (!this.keystore) throw new Error('Wallet not initialized');
+    const signature = this.keystore.signData(data);
+    return bytesToHex(new Uint8Array(signature));
   }
 
   async destroy(): Promise<void> {

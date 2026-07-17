@@ -6,16 +6,18 @@ import path from 'path';
 export default defineConfig({
   plugins: [wasm(), topLevelAwait()],
   build: {
-    lib: {
-      entry: 'src/background.ts',
-      formats: ['es'],
-      fileName: () => 'background.js',
+    rollupOptions: {
+      input: {
+        background: path.resolve(__dirname, 'src/background.ts'),
+        content: path.resolve(__dirname, 'src/content.ts'),
+      },
+      output: {
+        entryFileNames: '[name].js',
+      },
+      external: ['chrome'],
     },
     outDir: 'dist',
     emptyOutDir: false,
-    rollupOptions: {
-      external: ['chrome'],
-    },
     target: 'es2022',
     minify: false,
   },
