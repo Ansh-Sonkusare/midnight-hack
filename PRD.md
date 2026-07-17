@@ -288,7 +288,113 @@ midnight-wallet-extension/
 
 ---
 
-## 11. Open Questions
+## 11. Feature Plan: Multi-Account & Import Methods (v2)
+
+### 11.1 Multi-Account HD Wallet
+
+Replace the single-keypair wallet with a full HD wallet that derives multiple accounts from one seed.
+
+| Aspect | Design |
+|---|---|
+| Derivation | BIP-44 path `m/44'/917'/{account}'/0/0` — coin type 917 for Midnight |
+| Account 0 | Current default account; backwards-compatible with existing stored seed |
+| Account storage | Indexed list in `chrome.storage.local`: `{ name, derivationIndex, lastUsed }` |
+| Account switching | Dropdown in the status bar showing current account name + address pill; click to switch |
+| Account management | New tab or sub-view: list accounts, create new, rename, delete (if empty) |
+| Per-account state | Each account has its own balance, address, tx history |
+| Single seed backup | One BIP-39 mnemonic backs up all accounts (standard HD) |
+
+**Wallet manager changes:**
+```
+WalletManager
+  .initFromSeed(seed)
+  .createAccount(name?)       → new derivation at next unused index
+  .switchAccount(index)       → re-init facade with new keypair
+  .listAccounts()             → [{index, name, address, balance}]
+  .renameAccount(index, name)
+  .removeAccount(index)       → only if balance == 0
+```
+
+**Background message API additions:**
+```
+{ type: 'LIST_ACCOUNTS' }
+{ type: 'CREATE_ACCOUNT', name?: string }
+{ type: 'SWITCH_ACCOUNT', index: number }
+{ type: 'RENAME_ACCOUNT', index: number, name: string }
+{ type: 'REMOVE_ACCOUNT', index: number }
+```
+
+### 11.2 Additional Import Methods
+
+| Method | Flow | UX |
+|---|---|---|
+| **BIP-39 mnemonic** (existing) | Validate wordlist, convert to entropy hex | Current textarea |
+| **Hex seed** (existing) | Validate 64 hex chars, use as-is | Same textarea, auto-detect |
+| **Raw private key** | Accept 64-char hex private key, derive public key + address | New "Private Key" tab in import dialog |
+| **JSON keystore** | Parse `crypto` params, derive key from password, decrypt private key | File picker + password field |
+| **Generate new wallet** | `crypto.getRandomValues` → 256-bit entropy → BIP-39 mnemonic | "Create new wallet" button (replaces import on first run) |
+| **Import from file** | Drag-and-drop or file picker for plaintext mnemonic/hex | "Import from file" button |
+
+### 11.3 Import UI Redesign
+
+Replace the single textarea import view with a multi-method import screen:
+
+```
+┌──────────────────────────────┐
+│   Import Wallet              │
+│                              │
+│   [Mnemonic/Seed] [Private Key] [Keystore]  │  ← tab bar
+│                              │
+│   (content changes per tab)  │
+│                              │
+│   ─── or ───                │
+│                              │
+│   [Create new wallet]        │
+│   [Use dev seed]             │
+└──────────────────────────────┘
+```
+
+### 11.4 Account & Import UI
+
+```
+┌──────────────────────────────┐
+│  ● undeployed       [acct ▼] │  ← status bar with account selector
+├──────────────────────────────┤
+│  Balance                     │
+│  1,234.56 NIGHT              │
+│  DUST: 100,000               │
+│  ┌──────────────────┐ [cpy] │
+│  │ mn_addr_undepl…abc│       │
+│  └──────────────────┘       │
+├──────────────────────────────┤
+│  [Send] [Receive] [History] [Settings]
+```
+
+Account dropdown:
+```
+┌──────────────────────┐
+│  ○ Account 1 (default)│
+│  ○ Account 2 - dev   │
+│  ○ Account 3 - test  │
+│  ─────────────────── │
+│  + Create account    │
+│  Manage accounts...  │
+└──────────────────────┘
+```
+
+### 11.5 Implementation Order
+
+1. Refactor `WalletManager` to support multiple keypairs from one seed via BIP-44
+2. Add account CRUD operations to background message API
+3. Add account selector dropdown to status bar in popup
+4. Add account management view (create, rename, delete)
+5. Redesign import view with tabs (mnemonic, private key, keystore)
+6. Add "Create new wallet" flow (generate + display mnemonic)
+7. Add file import support
+
+---
+
+## 12. Open Questions
 
 - [x] Should the extension auto-generate a seed on first install, or require import?
 - [ ] Decided: require import on first run. User provides their dev seed (hex or mnemonic). Auto-generate can be added later.
