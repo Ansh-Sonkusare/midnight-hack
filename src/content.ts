@@ -58,10 +58,17 @@ window.addEventListener('message', async (event) => {
 
   try {
     const response = await chrome.runtime.sendMessage(bgMsg);
-    window.postMessage(
-      { source: 'midnight-wallet-content', type: 'RESPONSE', id: msg.id, payload: response },
-      '*',
-    );
+    if (response?.type === 'ERROR') {
+      window.postMessage(
+        { source: 'midnight-wallet-content', type: 'RESPONSE', id: msg.id, error: response.message ?? 'Unknown error' },
+        '*',
+      );
+    } else {
+      window.postMessage(
+        { source: 'midnight-wallet-content', type: 'RESPONSE', id: msg.id, payload: response },
+        '*',
+      );
+    }
   } catch (err) {
     window.postMessage(
       { source: 'midnight-wallet-content', type: 'RESPONSE', id: msg.id, error: err instanceof Error ? err.message : String(err) },

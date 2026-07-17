@@ -273,18 +273,38 @@ export class WalletManager {
       throw new Error('Wallet not initialized');
     }
     const bytes = typeof tx === 'string' ? hexToBytes(tx) : tx;
-    const deserialized = ledger.Transaction.deserialize('signature', 'proof', 'binding', bytes);
+    console.log(`[balanceTransaction] raw bytes (first 200): ${bytesToHex(bytes.slice(0, 100))}`);
     const ttl = new Date(Date.now() + 3_600_000);
-    const recipe = await this.facade.balanceFinalizedTransaction(
-      deserialized,
-      {
-        shieldedSecretKeys: this.shieldedSecretKeys,
-        dustSecretKey: this.dustSecretKey,
-      },
-      { ttl, tokenKindsToBalance: 'all' },
-    );
-    const finalized = await this.facade.finalizeRecipe(recipe);
-    return bytesToHex(finalized.serialize());
+    for (const [label, sig, proof, bind] of [
+      ['finalized', 'signature', 'proof', 'binding'],
+      ['unbound', 'signature', 'proof', 'no-binding'],
+      ['unproven', 'signature', 'pre-proof', 'no-binding'],
+    ] as [string, string, string, string][]) {
+      let d: any;
+      try {
+        d = ledger.Transaction.deserialize(sig, proof, bind, bytes);
+      } catch (e: any) {
+        console.log(`[balanceTransaction] ${label} deserialize fail: ${e.message ?? e}`);
+        continue;
+      }
+      try {
+        if (label === 'finalized') {
+          const r = await this.facade.balanceFinalizedTransaction(
+            d, { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey },
+            { ttl, tokenKindsToBalance: 'all' },
+          );
+          return bytesToHex((await this.facade.finalizeRecipe(r)).serialize());
+        }
+        const r = await this.facade.balanceUnboundTransaction(
+          d, { shieldedSecretKeys: this.shieldedSecretKeys, dustSecretKey: this.dustSecretKey },
+          { ttl, tokenKindsToBalance: 'all' },
+        );
+        return bytesToHex((await this.facade.finalizeRecipe(r)).serialize());
+      } catch (e: any) {
+        console.log(`[balanceTransaction] ${label} balance fail: ${e.message ?? e}`);
+      }
+    }
+    throw new Error('Could not deserialize or balance transaction with any known type');
   }
 
   async submitTransaction(tx: string | Uint8Array): Promise<string> {
