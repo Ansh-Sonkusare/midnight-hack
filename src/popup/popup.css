@@ -170,7 +170,7 @@ code, .mono {
 
 /* === Action Bar === */
 #action-bar {
-  display: grid; grid-template-columns: repeat(4, 1fr);
+  display: grid; grid-template-columns: repeat(5, 1fr);
   gap: 6px; padding: 14px 14px 0;
 }
 
@@ -774,3 +774,114 @@ hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
   display: flex; flex-direction: column; gap: 8px;
 }
 .modal-subform.hidden { display: none !important; }
+
+/* === Vault === */
+.vault-list {
+  display: flex; flex-direction: column; gap: 6px;
+  margin-bottom: 14px;
+}
+
+.vault-item {
+  padding: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  display: flex; flex-direction: column; gap: 6px;
+  transition: border-color var(--fast);
+}
+.vault-item:hover { border-color: #2a2a2a; }
+
+.vault-item-header {
+  display: flex; align-items: center; justify-content: space-between;
+}
+
+.vault-item-name {
+  font-size: 13px; font-weight: 500; color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.vault-item-status {
+  font-size: 9px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #151515;
+  color: var(--text-muted);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+.vault-item-status.active { color: #aaa; }
+
+.vault-item-address {
+  font-size: 10px;
+  font-family: 'SF Mono', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.vault-item-meta {
+  font-size: 10px;
+  color: var(--text-muted);
+  display: flex; gap: 12px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.vault-item-actions {
+  display: flex; gap: 4px; flex-wrap: wrap;
+  padding-top: 6px; border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
+
+.vault-item-actions .btn-sm {
+  font-size: 10px; padding: 4px 10px;
+}
+
+.vault-modal-body {
+  padding: 16px;
+  display: flex; flex-direction: column; gap: 12px;
+}
+
+.vault-modal-body .input-group { margin-bottom: 0; }
+
+.vault-modal-address {
+  font-size: 10px; color: var(--text-muted);
+  font-family: 'SF Mono', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  word-break: break-all;
+  padding: 8px 10px;
+  background: #080808;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.vault-proposal-detail {
+  font-size: 11px; color: var(--text-dim);
+  line-height: 1.5;
+  font-family: 'SF Mono', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  word-break: break-all;
+  padding: 8px 10px;
+  background: #080808;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.vault-state-row {
+  display: flex; justify-content: space-between;
+  font-size: 11px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+.vault-state-row:last-child { border-bottom: none; }
+.vault-state-label { color: var(--text-muted); }
+.vault-state-value { color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* Modal scroll fixes */
+.vault-modal-overlay .modal-card {
+  max-height: 480px;
+  display: flex;
+  flex-direction: column;
+}
+
+.vault-modal-overlay .vault-modal-body {
+  overflow-y: auto;
+  flex: 1;
+}

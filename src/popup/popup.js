@@ -75,6 +75,10 @@ async function refreshAddress() {
   if (res.type === 'ADDRESS') {
     $('#address-display').textContent = truncateAddress(res.unshielded);
     $('#receive-address').textContent = res.unshielded;
+    const signerIdEl = $('#receive-signer-id');
+    if (signerIdEl) {
+      signerIdEl.textContent = res.signerId || 'unknown';
+    }
   }
 }
 
@@ -95,7 +99,7 @@ async function refreshStatus() {
 
 async function refreshAll() {
   await setLoading(true);
-  await Promise.all([refreshBalance(), refreshAddress(), refreshStatus()]);
+  await Promise.all([refreshBalance(), refreshAddress(), refreshStatus(), refreshVaults()]);
   await setLoading(false);
 }
 
@@ -710,6 +714,22 @@ $('#copy-receive-btn').addEventListener('click', async () => {
   }
 });
 
+const copySignerIdBtn = $('#copy-signer-id-btn');
+if (copySignerIdBtn) {
+  copySignerIdBtn.addEventListener('click', async () => {
+    const id = $('#receive-signer-id').textContent;
+    if (!id || id === 'unknown') return;
+    try {
+      await navigator.clipboard.writeText(id);
+      const confirm = $('#copy-signer-id-confirm');
+      confirm.classList.remove('hidden');
+      setTimeout(() => confirm.classList.add('hidden'), 2000);
+    } catch (err) {
+      console.error('Failed to copy signer ID:', err);
+    }
+  });
+}
+
 // --- Settings: Export ---
 $('#export-btn').addEventListener('click', async () => {
   const display = $('#export-display');
@@ -1088,7 +1108,6 @@ $('#modal-import-btn').addEventListener('click', async () => {
   }
 });
 
-// Hook into settings tab switch to load network config + accounts
 const origSwitchTab = switchTab;
 switchTab = function (tabId) {
   origSwitchTab(tabId);
@@ -1096,7 +1115,560 @@ switchTab = function (tabId) {
     loadNetworkConfig();
     loadAccounts();
   }
+  if (tabId === 'vault') refreshVaults();
 };
+
+// --- Vault ---
+
+async function refreshVaults() {
+  const list = $('#vault-list');
+  const empty = $('#vault-empty');
+  const err = $('#vault-error');
+  err.classList.add('hidden');
+
+  list.innerHTML = '<p class="help-text" style="text-align:center">Loading multi-sig wallets…</p>';
+
+  const res = await sendMessage({ type: 'VAULT_LIST' });
+  if (res.type === 'ERROR') {
+    err.textContent = res.message;
+    err.classList.remove('hidden');
+    list.innerHTML = '';
+    return;
+  }
+  if (res.type !== 'VAULT_LIST_RESULT') {
+    list.innerHTML = '';
+    return;
+  }
+
+  if (res.vaults.length === 0) {
+    list.innerHTML = '';
+    empty.style.display = '';
+    return;
+  }
+
+  empty.style.display = 'none';
+  list.innerHTML = res.vaults.map(v => `
+    <div class="vault-item" data-address="${escapeHtml(v.contractAddress)}">
+      <div class="vault-item-header">
+        <span class="vault-item-name">${escapeHtml(v.name)}</span>
+        <span class="vault-item-status">${v.threshold} of ${v.signers.length}</span>
+      </div>
+      <div class="vault-item-address">${truncateAddress(v.contractAddress)}</div>
+      <div class="vault-item-meta">
+        <span>Signers: ${v.signers.length}</span>
+        <span>Threshold: ${v.threshold}</span>
+      </div>
+      <div class="vault-item-actions">
+        <button class="vault-deposit-btn btn-sm btn-secondary">Deposit</button>
+        <button class="vault-propose-btn btn-sm btn-secondary">Propose</button>
+        <button class="vault-add-signer-btn btn-sm btn-secondary">Add Signer</button>
+        <button class="vault-approve-btn btn-sm btn-secondary">Approve</button>
+        <button class="vault-execute-btn btn-sm btn-secondary">Execute</button>
+        <button class="vault-state-btn btn-sm btn-secondary">State</button>
+        <button class="vault-remove-btn btn-sm btn-warning">Remove</button>
+      </div>
+    </div>
+  `).join('');
+
+  list.querySelectorAll('.vault-deposit-btn').forEach(btn => {
+    btn.addEventListener('click', () => openVaultDeposit(btn.closest('.vault-item').dataset.address));
+  });
+  list.querySelectorAll('.vault-propose-btn').forEach(btn => {
+    btn.addEventListener('click', () => openVaultPropose(btn.closest('.vault-item').dataset.address));
+  });
+  list.querySelectorAll('.vault-add-signer-btn').forEach(btn => {
+    btn.addEventListener('click', () => openVaultAddSigner(btn.closest('.vault-item').dataset.address));
+  });
+  list.querySelectorAll('.vault-approve-btn').forEach(btn => {
+    btn.addEventListener('click', () => openVaultApprove(btn.closest('.vault-item').dataset.address));
+  });
+  list.querySelectorAll('.vault-execute-btn').forEach(btn => {
+    btn.addEventListener('click', () => openVaultExecute(btn.closest('.vault-item').dataset.address));
+  });
+  list.querySelectorAll('.vault-state-btn').forEach(btn => {
+    btn.addEventListener('click', () => showVaultState(btn.closest('.vault-item').dataset.address));
+  });
+  list.querySelectorAll('.vault-remove-btn').forEach(btn => {
+    btn.addEventListener('click', () => removeVault(btn.closest('.vault-item').dataset.address));
+  });
+}
+
+// --- Vault Deploy ---
+$('#vault-deploy-btn').addEventListener('click', async () => {
+  const name = $('#vault-deploy-name').value.trim();
+  const threshold = parseInt($('#vault-deploy-threshold').value);
+  const status = $('#vault-deploy-status');
+
+  if (!name) { status.textContent = 'Enter a multi-sig name.'; return; }
+  if (isNaN(threshold) || threshold < 1) { status.textContent = 'Threshold must be >= 1.'; return; }
+
+  const btn = $('#vault-deploy-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Deploying...';
+  status.textContent = '';
+
+  const res = await sendMessage({ type: 'VAULT_DEPLOY', threshold, signerIdHex: '', name });
+  btn.disabled = false;
+  btn.textContent = 'Deploy Multi-sig';
+
+  if (res.type === 'VAULT_DEPLOYED') {
+    status.textContent = `Deployed at ${truncateAddress(res.contractAddress)}`;
+    status.className = 'status-text success-text';
+    status.classList.remove('hidden');
+    await refreshVaults();
+  } else if (res.type === 'ERROR') {
+    status.textContent = res.message;
+    status.className = 'status-text error-text';
+    status.classList.remove('hidden');
+  }
+});
+
+// --- Vault Join ---
+$('#vault-join-btn').addEventListener('click', async () => {
+  const address = $('#vault-join-address').value.trim();
+  const name = $('#vault-join-name').value.trim() || address.slice(0, 16) + '...';
+  const status = $('#vault-join-status');
+
+  if (!address) { status.textContent = 'Enter a contract address.'; return; }
+
+  const btn = $('#vault-join-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Joining...';
+  status.textContent = '';
+
+  const res = await sendMessage({ type: 'VAULT_JOIN', contractAddress: address, signerIdHex: '', name });
+  btn.disabled = false;
+  btn.textContent = 'Join Multi-sig';
+
+  if (res.type === 'VAULT_JOINED') {
+    status.textContent = 'Joined multi-sig';
+    status.className = 'status-text success-text';
+    status.classList.remove('hidden');
+    await refreshVaults();
+  } else if (res.type === 'ERROR') {
+    status.textContent = res.message;
+    status.className = 'status-text error-text';
+    status.classList.remove('hidden');
+  }
+});
+
+// --- Vault Action Modals ---
+
+function openVaultModal(title, bodyHTML, submitBtnId, onSubmit) {
+  const existing = document.querySelector('.vault-modal-overlay');
+  if (existing) existing.remove();
+
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay vault-modal-overlay';
+  overlay.innerHTML = `
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>${escapeHtml(title)}</h3>
+        <button class="vault-modal-close modal-close">&times;</button>
+      </div>
+      <div class="vault-modal-body">
+        ${bodyHTML}
+      </div>
+    </div>
+  `;
+
+  overlay.querySelector('.vault-modal-close').addEventListener('click', () => overlay.remove());
+  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
+
+  document.body.appendChild(overlay);
+
+  // Wire the submit button AFTER the overlay is in the DOM
+  const submitBtn = document.getElementById(submitBtnId);
+  if (submitBtn) {
+    submitBtn.addEventListener('click', onSubmit);
+  }
+}
+
+function openVaultAddSigner(address) {
+  openVaultModal('Add Signer',
+    `<div class="vault-modal-address">${escapeHtml(address)}</div>
+    <div class="input-group">
+      <label for="vault-add-signer-id">New Signer ID (64-character hex)</label>
+      <input id="vault-add-signer-id" type="text" placeholder="c79a3024...">
+    </div>
+    <p id="vault-add-signer-error" class="error-text hidden" style="margin-bottom:8px"></p>
+    <button id="vault-add-signer-submit-btn" class="btn-primary" style="width:100%">Add Signer</button>`,
+    'vault-add-signer-submit-btn',
+    async () => {
+      const signerIdHex = $('#vault-add-signer-id').value.trim();
+      const errorEl = $('#vault-add-signer-error');
+      errorEl.classList.add('hidden');
+
+      if (!/^[0-9a-fA-F]{64}$/.test(signerIdHex)) {
+        errorEl.textContent = 'Signer ID must be a 64-character hex string.';
+        errorEl.classList.remove('hidden');
+        return;
+      }
+
+      const submitBtn = $('#vault-add-signer-submit-btn');
+      submitBtn.disabled = true;
+      submitBtn.innerHTML = '<span class="spinner"></span> Submitting...';
+
+      try {
+        const res = await sendMessage({
+          type: 'VAULT_ADD_SIGNER',
+          contractAddress: address,
+          newSignerIdHex: signerIdHex,
+        });
+
+        if (res.type === 'ERROR') {
+          throw new Error(res.message);
+        }
+
+        // Close modal and refresh vaults
+        document.querySelector('.vault-modal-overlay').remove();
+        await refreshVaults();
+        alert(`Add Signer transaction submitted! Tx: ${res.txHash}`);
+      } catch (err) {
+        errorEl.textContent = err.message ?? String(err);
+        errorEl.classList.remove('hidden');
+        submitBtn.disabled = false;
+        submitBtn.innerHTML = 'Add Signer';
+      }
+    }
+  );
+}
+
+function openVaultDeposit(address) {
+  openVaultModal('Deposit tNIGHT',
+    `<div class="vault-modal-address">${escapeHtml(address)}</div>
+    <p class="help-text" style="margin-bottom:12px;text-align:center">Fund the multi-sig vault on-chain with native tNIGHT tokens.</p>
+    <div class="input-group">
+      <label for="vault-deposit-amount">Amount (tNIGHT)</label>
+      <input id="vault-deposit-amount" type="text" inputmode="decimal" placeholder="0.00">
+    </div>
+    <button id="vault-deposit-submit" class="btn-primary">Submit Deposit</button>
+    <p id="vault-deposit-status" class="status-text"></p>`,
+    'vault-deposit-submit',
+    async () => {
+      const amountStr = document.getElementById('vault-deposit-amount').value.trim();
+      const status = document.getElementById('vault-deposit-status');
+
+      let amount;
+      try { amount = parseNight(amountStr || '0'); } catch { status.textContent = 'Invalid amount.'; return; }
+
+      if (amount <= 0n) { status.textContent = 'Amount must be greater than zero.'; return; }
+
+      const btn = document.getElementById('vault-deposit-submit');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> Depositing...';
+      status.textContent = '';
+
+      let res;
+      try {
+        res = await sendMessage({ type: 'VAULT_DEPOSIT', contractAddress: address, value: amount.toString() });
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Submit Deposit';
+        status.textContent = 'Message error: ' + String(err);
+        status.className = 'status-text error-text';
+        return;
+      }
+
+      btn.disabled = false;
+      btn.textContent = 'Submit Deposit';
+
+      if (!res || !res.type) {
+        status.textContent = 'No response from background. Check extension logs.';
+        status.className = 'status-text error-text';
+      } else if (res.type === 'VAULT_TX_SUBMITTED') {
+        status.textContent = `✓ Deposit transaction submitted! Tx: ${res.txHash.slice(0, 20)}…`;
+        status.className = 'status-text success-text';
+        status.removeAttribute('hidden');
+      } else if (res.type === 'ERROR') {
+        status.textContent = res.message;
+        status.className = 'status-text error-text';
+        status.removeAttribute('hidden');
+      }
+    }
+  );
+}
+
+function openVaultPropose(address) {
+  openVaultModal('Propose Transaction',
+    `<div class="vault-modal-address">${escapeHtml(address)}</div>
+    <div class="input-group">
+      <label for="vault-propose-dest">Destination address</label>
+      <input id="vault-propose-dest" type="text" placeholder="0x...">
+    </div>
+    <div class="input-group">
+      <label for="vault-propose-value">Value (tNIGHT)</label>
+      <input id="vault-propose-value" type="text" inputmode="decimal" placeholder="0.00">
+    </div>
+    <div class="input-group">
+      <label for="vault-propose-calldata">Calldata (hex, optional)</label>
+      <input id="vault-propose-calldata" type="text" placeholder="0x">
+    </div>
+    <button id="vault-propose-submit" class="btn-primary">Submit Proposal</button>
+    <p id="vault-propose-status" class="status-text"></p>`,
+    'vault-propose-submit',
+    async () => {
+      const dest = document.getElementById('vault-propose-dest').value.trim();
+      const valueStr = document.getElementById('vault-propose-value').value.trim();
+      const calldata = document.getElementById('vault-propose-calldata').value.trim();
+      const status = document.getElementById('vault-propose-status');
+
+      if (!dest) { status.textContent = 'Enter destination address.'; return; }
+
+      let value;
+      try { value = parseNight(valueStr || '0'); } catch { status.textContent = 'Invalid value.'; return; }
+
+      const btn = document.getElementById('vault-propose-submit');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> Proposing...';
+      status.textContent = '';
+
+      let res;
+      try {
+        res = await sendMessage({ type: 'VAULT_PROPOSE', contractAddress: address, destination: dest, value: value.toString(), calldata });
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Submit Proposal';
+        status.textContent = 'Message error: ' + String(err);
+        status.className = 'status-text error-text';
+        return;
+      }
+
+      btn.disabled = false;
+      btn.textContent = 'Submit Proposal';
+
+      if (!res || !res.type) {
+        status.textContent = 'No response from background. Check extension logs.';
+        status.className = 'status-text error-text';
+      } else if (res.type === 'VAULT_TX_SUBMITTED') {
+        status.textContent = `✓ Proposal submitted! Tx: ${res.txHash.slice(0, 20)}…`;
+        status.className = 'status-text success-text';
+        status.removeAttribute('hidden');
+      } else if (res.type === 'ERROR') {
+        status.textContent = res.message;
+        status.className = 'status-text error-text';
+        status.removeAttribute('hidden');
+      }
+    }
+  );
+}
+
+function openVaultApprove(address) {
+  openVaultModal('Approve Proposal',
+    `<div class="vault-modal-address">${escapeHtml(address)}</div>
+    <div class="input-group">
+      <label for="vault-approve-nonce">Proposal nonce</label>
+      <input id="vault-approve-nonce" type="text" inputmode="numeric" placeholder="0">
+    </div>
+    <button id="vault-approve-submit" class="btn-primary">Approve</button>
+    <p id="vault-approve-status" class="status-text"></p>`,
+    'vault-approve-submit',
+    async () => {
+      const nonce = document.getElementById('vault-approve-nonce').value.trim();
+      const status = document.getElementById('vault-approve-status');
+      if (!nonce) { status.textContent = 'Enter proposal nonce.'; return; }
+
+      const btn = document.getElementById('vault-approve-submit');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> Approving...';
+      status.textContent = '';
+
+      let res;
+      try {
+        res = await sendMessage({ type: 'VAULT_APPROVE', contractAddress: address, nonce });
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Approve';
+        status.textContent = 'Message error: ' + String(err);
+        status.className = 'status-text error-text';
+        return;
+      }
+
+      btn.disabled = false;
+      btn.textContent = 'Approve';
+
+      if (!res || !res.type) {
+        status.textContent = 'No response from background. Check extension logs.';
+        status.className = 'status-text error-text';
+      } else if (res.type === 'VAULT_TX_SUBMITTED') {
+        status.textContent = `✓ Approved! Tx: ${res.txHash.slice(0, 20)}…`;
+        status.className = 'status-text success-text';
+        status.removeAttribute('hidden');
+      } else if (res.type === 'ERROR') {
+        status.textContent = res.message;
+        status.className = 'status-text error-text';
+        status.removeAttribute('hidden');
+      }
+    }
+  );
+}
+
+function openVaultExecute(address) {
+  openVaultModal('Execute Proposal',
+    `<div class="vault-modal-address">${escapeHtml(address)}</div>
+    <div class="input-group">
+      <label for="vault-execute-nonce">Proposal nonce</label>
+      <input id="vault-execute-nonce" type="text" inputmode="numeric" placeholder="0">
+    </div>
+    <button id="vault-execute-submit" class="btn-primary">Execute</button>
+    <p id="vault-execute-status" class="status-text"></p>`,
+    'vault-execute-submit',
+    async () => {
+      const nonce = document.getElementById('vault-execute-nonce').value.trim();
+      const status = document.getElementById('vault-execute-status');
+      if (!nonce) { status.textContent = 'Enter proposal nonce.'; return; }
+
+      const btn = document.getElementById('vault-execute-submit');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> Executing...';
+      status.textContent = '';
+
+      let res;
+      try {
+        res = await sendMessage({ type: 'VAULT_EXECUTE', contractAddress: address, nonce });
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = 'Execute';
+        status.textContent = 'Message error: ' + String(err);
+        status.className = 'status-text error-text';
+        return;
+      }
+
+      btn.disabled = false;
+      btn.textContent = 'Execute';
+
+      if (!res || !res.type) {
+        status.textContent = 'No response from background. Check extension logs.';
+        status.className = 'status-text error-text';
+      } else if (res.type === 'VAULT_TX_SUBMITTED') {
+        status.textContent = `✓ Executed! Tx: ${res.txHash.slice(0, 20)}…`;
+        status.className = 'status-text success-text';
+        status.removeAttribute('hidden');
+      } else if (res.type === 'ERROR') {
+        status.textContent = res.message;
+        status.className = 'status-text error-text';
+        status.removeAttribute('hidden');
+      }
+    }
+  );
+}
+
+async function showVaultState(address) {
+  const modal = document.querySelector('.vault-modal-overlay');
+  if (modal) modal.remove();
+
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay vault-modal-overlay';
+  overlay.innerHTML = `
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Multi-sig State</h3>
+        <button class="vault-modal-close modal-close">&times;</button>
+      </div>
+      <div class="vault-modal-body">
+        <div class="vault-modal-address">${escapeHtml(address)}</div>
+        <p class="help-text" style="text-align:center">Loading state…</p>
+      </div>
+    </div>
+  `;
+  overlay.querySelector('.vault-modal-close').addEventListener('click', () => overlay.remove());
+  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
+  document.body.appendChild(overlay);
+
+  const body = overlay.querySelector('.vault-modal-body');
+  let res;
+  try {
+    res = await sendMessage({ type: 'VAULT_GET_STATE', contractAddress: address });
+  } catch (err) {
+    body.innerHTML = `
+      <div class="vault-modal-address">${escapeHtml(address)}</div>
+      <p class="error-text">Failed to query multi-sig state: ${escapeHtml(String(err))}</p>
+    `;
+    return;
+  }
+
+  // Guard: res may be undefined if the background failed to serialize its response
+  if (!res || !res.type) {
+    body.innerHTML = `
+      <div class="vault-modal-address">${escapeHtml(address)}</div>
+      <p class="error-text">No response from background. Check extension logs.</p>
+    `;
+    return;
+  }
+
+  if (res.type === 'ERROR') {
+    body.innerHTML = `
+      <div class="vault-modal-address">${escapeHtml(address)}</div>
+      <p class="error-text">${escapeHtml(res.message)}</p>
+    `;
+    return;
+  }
+
+  if (res.type !== 'VAULT_STATE' || !res.state) {
+    body.innerHTML = `
+      <div class="vault-modal-address">${escapeHtml(address)}</div>
+      <p class="help-text" style="text-align:center">No state found.</p>
+    `;
+    return;
+  }
+
+  const s = res.state;
+  const rows = [
+    { label: 'Balance', value: s.balance != null ? `${formatNight(s.balance)} tNIGHT` : '0 tNIGHT' },
+    { label: 'Threshold', value: s.threshold != null ? String(s.threshold) : '?' },
+    { label: 'Proposal Nonce (next)', value: s.nonce != null ? String(s.nonce) : '?' },
+    { label: 'Signer Count', value: s.signers ? String(s.signers.length) : '?' },
+  ];
+
+  const signersHtml = s.signers && s.signers.length > 0
+    ? `<div class="vault-state-row" style="flex-direction:column;align-items:flex-start;gap:4px">
+        <span class="vault-state-label">Signers</span>
+        ${s.signers.map(sig => `<span class="vault-state-value" style="font-size:11px;word-break:break-all">${escapeHtml(sig)}</span>`).join('')}
+       </div>`
+    : '';
+
+  let proposalsHtml = '';
+  if (s.proposals && s.proposals.length > 0) {
+    proposalsHtml = `
+      <div style="margin-top:12px">
+        <span class="vault-state-label" style="font-size:13px;font-weight:600">Active Proposals (${s.proposals.length})</span>
+        ${s.proposals.map(p => `
+          <div class="vault-state-row" style="flex-direction:column;align-items:flex-start;gap:3px;margin-top:8px;padding:8px;background:rgba(255,255,255,0.05);border-radius:8px">
+            <div style="display:flex;justify-content:space-between;width:100%">
+              <span class="vault-state-label">Nonce <b>${escapeHtml(p.nonce)}</b></span>
+              <span class="vault-state-value" style="color:${p.executed ? '#4caf50' : '#ffb74d'}">${p.executed ? '✓ Executed' : '⏳ Pending'}</span>
+            </div>
+            <span class="vault-state-value" style="font-size:11px">Value: ${formatNight(p.value)} tNIGHT</span>
+            <span class="vault-state-value" style="font-size:11px">Approvals: ${escapeHtml(String(p.approvalCount))}</span>
+            <span class="vault-state-value" style="font-size:10px;word-break:break-all;opacity:0.7">Dest: ${escapeHtml(p.destination)}</span>
+          </div>
+        `).join('')}
+      </div>`;
+  } else {
+    proposalsHtml = `<p class="help-text" style="text-align:center;margin-top:10px">No active proposals.</p>`;
+  }
+
+  body.innerHTML = `
+    <div class="vault-modal-address">${escapeHtml(address)}</div>
+    ${rows.map(r => `
+      <div class="vault-state-row">
+        <span class="vault-state-label">${escapeHtml(r.label)}</span>
+        <span class="vault-state-value">${escapeHtml(r.value)}</span>
+      </div>
+    `).join('')}
+    ${signersHtml}
+    ${proposalsHtml}
+  `;
+}
+
+
+async function removeVault(address) {
+  if (!confirm(`Remove multi-sig wallet ${address.slice(0, 16)}… from your list?`)) return;
+  const res = await sendMessage({ type: 'VAULT_REMOVE', contractAddress: address });
+  if (res.type === 'VAULT_REMOVED' || res.type === 'OK') {
+    await refreshVaults();
+  }
+}
 
 // --- Init ---
 checkWallet();

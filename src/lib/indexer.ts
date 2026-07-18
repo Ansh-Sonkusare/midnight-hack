@@ -1,14 +1,15 @@
 import { resolveConfig, STORAGE_KEYS } from './config';
 import type { TxRecord } from './wallet';
+import { MidnightBech32m, UnshieldedAddress } from '@midnight-ntwrk/wallet-sdk-address-format';
 
-const SYNC_VERSION = 2;
+const SYNC_VERSION = 4;
 const SYNC_VERSION_KEY = 'sync_cache_version';
 const BATCH_SIZE = 500;
 const BATCH_DELAY = 2000;
 const POLL_DELAY = 15000;
 
-let syncTimer: ReturnType<typeof setTimeout> | null = null;
-let syncingAddress: string | null = null;
+const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let syncingAddresses: string[] = [];
 let isPaused = false;
 
 interface AddressState {
@@ -73,32 +74,42 @@ export async function getCachedTxs(address: string, limit = 50): Promise<TxRecor
 }
 
 export async function startBackgroundSync(address: string): Promise<void> {
-  if (syncTimer) {
-    clearTimeout(syncTimer);
-    syncTimer = null;
-  }
   const { [SYNC_VERSION_KEY]: stored } = await chrome.storage.local.get(SYNC_VERSION_KEY);
   if (stored !== SYNC_VERSION) {
     console.log(`[Sync] cache version mismatch (${stored ?? 'none'} -> ${SYNC_VERSION}), clearing`);
     await chrome.storage.local.remove([STORAGE_KEYS.SYNC_STATE, STORAGE_KEYS.TX_HISTORY]);
     await chrome.storage.local.set({ [SYNC_VERSION_KEY]: SYNC_VERSION });
   }
-  syncingAddress = address;
+  if (!syncingAddresses.includes(address)) {
+    syncingAddresses.push(address);
+  }
   isPaused = false;
   scheduleBatch(address);
 }
 
-export function stopBackgroundSync(): void {
-  if (syncTimer) {
-    clearTimeout(syncTimer);
-    syncTimer = null;
+export function stopBackgroundSync(address?: string): void {
+  if (address) {
+    if (syncTimers.has(address)) {
+      clearTimeout(syncTimers.get(address)!);
+      syncTimers.delete(address);
+    }
+    syncingAddresses = syncingAddresses.filter(a => a !== address);
+  } else {
+    for (const [addr, timer] of syncTimers) {
+      clearTimeout(timer);
+    }
+    syncTimers.clear();
+    syncingAddresses = [];
   }
-  syncingAddress = null;
 }
 
-function scheduleBatch(address: string): void {
-  if (isPaused || syncingAddress !== address) return;
-  syncTimer = setTimeout(() => runBatch(address), BATCH_DELAY);
+function scheduleBatch(address: string, delay = BATCH_DELAY): void {
+  if (isPaused || !syncingAddresses.includes(address)) return;
+  if (syncTimers.has(address)) {
+    clearTimeout(syncTimers.get(address)!);
+  }
+  const timer = setTimeout(() => runBatch(address), delay);
+  syncTimers.set(address, timer);
 }
 
 function normalizeState(raw: any): AddressState {
@@ -112,7 +123,7 @@ function normalizeState(raw: any): AddressState {
 }
 
 async function runBatch(address: string): Promise<void> {
-  if (isPaused || syncingAddress !== address) return;
+  if (isPaused || !syncingAddresses.includes(address)) return;
 
   const store = await loadStore();
   const raw = store[address];
@@ -153,7 +164,7 @@ async function runBatch(address: string): Promise<void> {
       }
       store[address] = s;
       await saveStore(store);
-      syncTimer = setTimeout(() => runBatch(address), POLL_DELAY);
+      scheduleBatch(address, POLL_DELAY);
       return;
     }
     // Mid-sync, chain grew — update total, keep scanning
@@ -163,7 +174,7 @@ async function runBatch(address: string): Promise<void> {
     // Fully synced. Poll for new blocks later.
     store[address] = s;
     await saveStore(store);
-    syncTimer = setTimeout(() => runBatch(address), POLL_DELAY);
+    scheduleBatch(address, POLL_DELAY);
     return;
   }
 
@@ -234,6 +245,18 @@ query BlockTransactions($height: Int!) {
 }`;
 
 function normalizeAddress(addr: string): string {
+  if (addr.startsWith('mn_')) {
+    try {
+      const parsed = MidnightBech32m.parse(addr);
+      const decoded = parsed.decode(UnshieldedAddress, parsed.network);
+      const bytes = new Uint8Array(decoded.data.buffer, decoded.data.byteOffset, decoded.data.byteLength);
+      let hex = '';
+      for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+      return hex.toLowerCase();
+    } catch (e) {
+      console.warn('[Sync] Failed to normalize Bech32m address to hex:', e);
+    }
+  }
   const s = addr.startsWith('0x') ? addr.slice(2) : addr;
   return s.toLowerCase();
 }
@@ -254,13 +277,17 @@ function txsFromBlockResult(result: IndexerBlockResult, normalizedAddr: string, 
       const changeBack = receiving.reduce((s, o) => s + BigInt(o.value), 0n);
       const net = totalSpent - changeBack;
       if (net > 0n) {
-        txs.push({ hash: tx.hash, type: 'sent', amount: net.toString(), counterparty: spending[0].owner, timestamp: result.timestamp });
+        const recipient = (tx.unshieldedCreatedOutputs ?? []).find(
+          (o) => normalizeAddress(o.owner) !== normalizedAddr,
+        )?.owner ?? spending[0].owner;
+        txs.push({ hash: tx.hash, type: 'sent', amount: net.toString(), counterparty: recipient, timestamp: result.timestamp });
         newCount++;
       }
     }
     if (receiving.length > 0 && spending.length === 0) {
       for (const inc of receiving) {
-        txs.push({ hash: tx.hash, type: 'received', amount: inc.value, counterparty: inc.owner, timestamp: result.timestamp });
+        const sender = (tx.unshieldedSpentOutputs ?? [])[0]?.owner ?? inc.owner;
+        txs.push({ hash: tx.hash, type: 'received', amount: inc.value, counterparty: sender, timestamp: result.timestamp });
         newCount++;
       }
     }

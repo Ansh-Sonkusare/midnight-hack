@@ -64,11 +64,21 @@ export const STORAGE_KEYS = {
   ACCOUNTS: 'wallet_accounts',
   ACTIVE_ACCOUNT: 'wallet_active_account',
   SYNC_STATE: 'wallet_sync_state',
+  VAULTS: 'vaults',
 } as const;
 
 export interface AccountMeta {
   index: number;
   name: string;
+}
+
+export interface VaultMeta {
+  contractAddress: string;
+  threshold: number;
+  signers: string[];
+  name: string;
+  createdAt: number;
+  networkId: string;
 }
 
 export function getConfig(): typeof DEFAULTS {

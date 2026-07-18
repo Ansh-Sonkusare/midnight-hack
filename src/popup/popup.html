@@ -57,6 +57,12 @@
         </span>
         <span class="action-label">History</span>
       </button>
+      <button class="action-btn" data-tab="vault">
+        <span class="action-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </span>
+        <span class="action-label">Multi-sig</span>
+      </button>
       <button class="action-btn" data-tab="settings">
         <span class="action-icon">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -133,6 +139,14 @@
         <div id="receive-address" class="address-box"></div>
         <button id="copy-receive-btn" class="btn-secondary">Copy address</button>
         <p id="copy-confirm" class="success-text hidden">Copied!</p>
+        
+        <hr style="margin:16px 0;opacity:0.3">
+        
+        <h3>Multisig Signer ID</h3>
+        <p class="help-text">Use this ID to add this account as a signer to a vault:</p>
+        <div id="receive-signer-id" class="address-box" style="font-size:11px;word-break:break-all"></div>
+        <button id="copy-signer-id-btn" class="btn-secondary">Copy Signer ID</button>
+        <p id="copy-signer-id-confirm" class="success-text hidden">Copied!</p>
       </section>
 
       <!-- History Tab -->
@@ -149,6 +163,42 @@
           <p class="help-text" id="history-empty">No transactions yet.</p>
         </div>
         <p id="history-error" class="error-text hidden"></p>
+      </section>
+
+      <!-- Vault Tab -->
+      <section id="view-vault" class="tab-view hidden">
+        <h2>Multi-sig Wallets</h2>
+        <div id="vault-list" class="vault-list"></div>
+        <p id="vault-empty" class="help-text" style="text-align:center">No multi-sig wallets yet. Deploy or join one below.</p>
+        <p id="vault-error" class="error-text hidden"></p>
+
+        <hr>
+
+        <h3>Deploy New Multi-sig</h3>
+        <div class="input-group">
+          <label for="vault-deploy-name">Multi-sig name</label>
+          <input id="vault-deploy-name" type="text" placeholder="My Multi-sig">
+        </div>
+        <div class="input-group">
+          <label for="vault-deploy-threshold">Signature threshold</label>
+          <input id="vault-deploy-threshold" type="number" min="1" value="2">
+        </div>
+        <button id="vault-deploy-btn" class="btn-primary">Deploy Multi-sig</button>
+        <p id="vault-deploy-status" class="status-text"></p>
+
+        <hr>
+
+        <h3>Join Existing Multi-sig</h3>
+        <div class="input-group">
+          <label for="vault-join-address">Contract address</label>
+          <input id="vault-join-address" type="text" placeholder="...">
+        </div>
+        <div class="input-group">
+          <label for="vault-join-name">Display name</label>
+          <input id="vault-join-name" type="text" placeholder="My Multi-sig">
+        </div>
+        <button id="vault-join-btn" class="btn-primary">Join Multi-sig</button>
+        <p id="vault-join-status" class="status-text"></p>
       </section>
 
       <!-- Settings Tab -->

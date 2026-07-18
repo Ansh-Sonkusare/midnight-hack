@@ -2,6 +2,7 @@ import { mnemonicToSeedSync, generateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import * as Rx from 'rxjs';
 import * as ledger from '@midnight-ntwrk/ledger-v8';
+import { setNetworkId } from '@midnight-ntwrk/midnight-js-network-id';
 import { WalletFacade } from '@midnight-ntwrk/wallet-sdk-facade';
 import { DustWallet } from '@midnight-ntwrk/wallet-sdk-dust-wallet';
 import { HDWallet, Roles } from '@midnight-ntwrk/wallet-sdk-hd';
@@ -14,7 +15,8 @@ import {
 } from '@midnight-ntwrk/wallet-sdk-unshielded-wallet';
 import { UnshieldedAddress, MidnightBech32m, ShieldedAddress } from '@midnight-ntwrk/wallet-sdk-address-format';
 import { resolveConfig, NETWORK_ID, STORAGE_KEYS } from './config';
-import type { AccountMeta } from './config';
+import type { AccountMeta, VaultMeta } from './config';
+import { makeContractProviders } from './vault';
 
 function hexToBytes(hex: string): Uint8Array {
   const h = hex.startsWith('0x') ? hex.slice(2) : hex;
@@ -49,6 +51,50 @@ function bytesToHex(bytes: Uint8Array): string {
     hex += b.toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+function normalizeAddress(address: string): string {
+  const cleanHex = address.startsWith('0x') ? address.slice(2) : address;
+  if (/^[0-9a-fA-F]{64}$/.test(cleanHex)) {
+    const bytes = hexToBytes(cleanHex);
+    const addr = new UnshieldedAddress(Buffer.from(bytes));
+    const result = MidnightBech32m.encode(NETWORK_ID, addr).asString();
+    log(`normalizeAddress: converted hex address ${address} to Bech32m: ${result}`);
+    return result;
+  }
+  return address;
+}
+
+function signTransactionIntents(
+  tx: { intents?: Map<number, any> } | undefined,
+  signFn: (payload: Uint8Array) => any,
+  proofMarker: 'proof' | 'pre-proof',
+): void {
+  if (!tx?.intents || tx.intents.size === 0) return;
+
+  for (const segment of tx.intents.keys()) {
+    const intent = tx.intents.get(segment);
+    if (!intent) continue;
+
+    const cloned = ledger.Intent.deserialize('signature', proofMarker, 'pre-binding', intent.serialize());
+    const signature = signFn(cloned.signatureData(segment));
+
+    if (cloned.fallibleUnshieldedOffer) {
+      const sigs = cloned.fallibleUnshieldedOffer.inputs.map(
+        (_: ledger.UtxoSpend, i: number) => cloned.fallibleUnshieldedOffer!.signatures.at(i) ?? signature,
+      );
+      cloned.fallibleUnshieldedOffer = cloned.fallibleUnshieldedOffer.addSignatures(sigs);
+    }
+
+    if (cloned.guaranteedUnshieldedOffer) {
+      const sigs = cloned.guaranteedUnshieldedOffer.inputs.map(
+        (_: ledger.UtxoSpend, i: number) => cloned.guaranteedUnshieldedOffer!.signatures.at(i) ?? signature,
+      );
+      cloned.guaranteedUnshieldedOffer = cloned.guaranteedUnshieldedOffer.addSignatures(sigs);
+    }
+
+    tx.intents.set(segment, cloned);
+  }
 }
 
 export interface WalletState {
@@ -109,9 +155,14 @@ export class WalletManager {
   private keystore: ReturnType<typeof createKeystore> | null = null;
   private seedHex: string = '';
   private currentAccountIndex: number = 0;
+  private activeAccountSeedHex: string = '';
 
   get isInitialized(): boolean {
     return this.facade !== null;
+  }
+
+  get seedHexValue(): string {
+    return this.activeAccountSeedHex || this.seedHex;
   }
 
   get activeAccountIndex(): number {
@@ -205,6 +256,7 @@ export class WalletManager {
     this.shieldedSecretKeys = ledger.ZswapSecretKeys.fromSeed(derived.keys[Roles.Zswap]);
     this.dustSecretKey = ledger.DustSecretKey.fromSeed(derived.keys[Roles.Dust]);
     this.keystore = createKeystore(derived.keys[Roles.NightExternal], NETWORK_ID);
+    this.activeAccountSeedHex = bytesToHex(derived.keys[Roles.NightExternal]);
 
     const cfg = resolveConfig();
     log(`buildWallet: indexer=${cfg.indexer}, node=${cfg.node}, proofServer=${cfg.proofServer}`);
@@ -364,7 +416,8 @@ export class WalletManager {
       log('sendNight: DUST generated');
     }
 
-    const parsed = MidnightBech32m.parse(toAddress);
+    const normalized = normalizeAddress(toAddress);
+    const parsed = MidnightBech32m.parse(normalized);
     const receiverAddress = UnshieldedAddress.codec.decode(NETWORK_ID, parsed);
     const ttl = new Date(Date.now() + 30 * 60 * 1000);
 
@@ -536,7 +589,7 @@ export class WalletManager {
                   type: o.type,
                   receiverAddress: UnshieldedAddress.codec.decode(
                     NETWORK_ID,
-                    MidnightBech32m.parse(o.recipient),
+                    MidnightBech32m.parse(normalizeAddress(o.recipient)),
                   ),
                   amount: o.value,
                 })),
@@ -624,7 +677,7 @@ export class WalletManager {
                   type: o.type,
                   receiverAddress: UnshieldedAddress.codec.decode(
                     NETWORK_ID,
-                    MidnightBech32m.parse(o.recipient),
+                    MidnightBech32m.parse(normalizeAddress(o.recipient)),
                   ),
                   amount: o.value,
                 })),
@@ -836,6 +889,7 @@ export class WalletManager {
     this.keystore = null;
     this.seedHex = '';
     this.currentAccountIndex = 0;
+    this.activeAccountSeedHex = '';
   }
 
   // --- Account management ---
@@ -892,5 +946,46 @@ export class WalletManager {
       const next = filtered[0].index;
       await this.switchAccount(next);
     }
+  }
+
+  // ── Vault (multisig) methods ──
+
+  private getVaultsStorageKey(): string {
+    return `${STORAGE_KEYS.VAULTS}_acc_${this.currentAccountIndex}`;
+  }
+
+  async listVaults(): Promise<VaultMeta[]> {
+    const key = this.getVaultsStorageKey();
+    const result = await chrome.storage.local.get(key);
+    return (result[key] as VaultMeta[]) ?? [];
+  }
+
+  async saveVault(meta: VaultMeta): Promise<void> {
+    const key = this.getVaultsStorageKey();
+    const vaults = await this.listVaults();
+    const idx = vaults.findIndex((v) => v.contractAddress === meta.contractAddress);
+    if (idx >= 0) {
+      vaults[idx] = meta;
+    } else {
+      vaults.push(meta);
+    }
+    await chrome.storage.local.set({ [key]: vaults });
+  }
+
+  async removeVault(contractAddress: string): Promise<void> {
+    const key = this.getVaultsStorageKey();
+    const vaults = await this.listVaults();
+    const filtered = vaults.filter((v) => v.contractAddress !== contractAddress);
+    await chrome.storage.local.set({ [key]: filtered });
+  }
+
+  async vaultProviders() {
+    const cfg = resolveConfig();
+    setNetworkId(cfg.networkId as any);
+    return makeContractProviders(
+      this,
+      cfg.indexer,
+      cfg.proofServer,
+    );
   }
 }

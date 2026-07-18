@@ -23,6 +23,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
+      '@midnight-ntwrk/midnight-js-network-id': path.resolve(__dirname, 'src/lib/midnight-network-id.ts'),
       crypto: path.resolve(__dirname, 'src/lib/crypto-shim.ts'),
       assert: path.resolve(__dirname, 'src/lib/assert-shim.ts'),
     },

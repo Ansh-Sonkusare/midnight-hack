@@ -1,9 +1,11 @@
 import { Buffer } from 'buffer';
 globalThis.Buffer = Buffer;
 
+import { setNetworkId } from '@midnight-ntwrk/midnight-js-network-id';
 import { parseCoinPublicKeyToHex, parseEncPublicKeyToHex } from '@midnight-ntwrk/midnight-js-utils';
 import { createCheckPayload, createProvingPayload, parseCheckResult } from '@midnight-ntwrk/midnight-js-protocol/ledger';
 import { zkConfigToProvingKeyMaterial } from '@midnight-ntwrk/midnight-js-types';
+import { MidnightBech32m, UnshieldedAddress } from '@midnight-ntwrk/wallet-sdk-address-format';
 import { WalletManager } from './lib/wallet';
 import {
   fetchUnshieldedHistory,
@@ -19,8 +21,105 @@ import {
   saveConfigOverrides,
   resolveConfig,
 } from './lib/config';
+import {
+  genSignerId,
+  deployVault,
+  vaultCall,
+  queryContractState,
+  decodeVaultState,
+} from './lib/vault';
+import { startVaultExecutor, stopVaultExecutor, stopAllVaultExecutors } from './lib/vault-executor';
 
 const DAPP_PERMISSIONS_KEY = 'dapp_permissions';
+
+/**
+ * Convert any address format into a 32-byte Uint8Array suitable for Bytes<32> contract args.
+ *
+ * Supported input formats:
+ *   - Midnight bech32 address: mn_addr_undeployed... or mn_addr_... → decoded via MidnightBech32m
+ *   - Hex string (with or without 0x prefix) → decoded as raw bytes, zero-padded to 32
+ *   - Anything else → UTF-8 encoded and zero-padded to 32 (best-effort)
+ */
+function destinationToBytes(input: string): Uint8Array {
+  const out = new Uint8Array(32);
+
+  // Midnight bech32 address (mn_addr_...)
+  if (input.startsWith('mn_')) {
+    try {
+      const parsed = MidnightBech32m.parse(input);
+      const addr = parsed.decode(UnshieldedAddress, parsed.network);
+      const bytes = new Uint8Array(addr.data.buffer, addr.data.byteOffset, addr.data.byteLength);
+      out.set(bytes.slice(0, 32));
+      console.log('[destinationToBytes] Decoded bech32 address, network:', parsed.network, 'bytes:', bytes.length);
+      return out;
+    } catch (e) {
+      console.warn('[destinationToBytes] bech32 parse failed, falling back:', e);
+    }
+  }
+
+  // Hex string (0x-prefixed or plain)
+  const hex = input.startsWith('0x') ? input.slice(2) : input;
+  if (/^[0-9a-fA-F]+$/.test(hex) && hex.length > 0) {
+    const raw = hexToBytes(hex);
+    out.set(raw.slice(0, 32));
+    console.log('[destinationToBytes] Decoded hex, bytes:', raw.length);
+    return out;
+  }
+
+  // Fallback: UTF-8 encode
+  console.warn('[destinationToBytes] Unknown format, UTF-8 encoding:', input);
+  const encoded = new TextEncoder().encode(input);
+  out.set(encoded.slice(0, 32));
+  return out;
+}
+
+
+function friendlyError(e: any): string {
+  let messages: string[] = [];
+  let current = e;
+  while (current) {
+    messages.push(String(current.message ?? current));
+    current = current.cause;
+  }
+  const fullError = messages.join(' | ').toLowerCase();
+
+  // 1. Check for contract assertion failures (e.g. "failed assert: proposal does not exist")
+  if (fullError.includes('failed assert:')) {
+    const assertMsg = messages.find(m => m.toLowerCase().includes('failed assert:'));
+    if (assertMsg) {
+      const idx = assertMsg.toLowerCase().indexOf('failed assert:');
+      const rawReason = assertMsg.slice(idx + 'failed assert:'.length).trim();
+      if (rawReason) {
+        return rawReason.charAt(0).toUpperCase() + rawReason.slice(1);
+      }
+    }
+  }
+
+  // 2. Check for balance/funding errors
+  if (fullError.includes('custom error: 138') || fullError.includes('insufficient balance') || fullError.includes('insufficient funds') || fullError.includes('no balancing')) {
+    return 'Insufficient funds. Please make sure your wallet has enough tNIGHT to cover the transaction value and fees.';
+  }
+  if (fullError.includes('custom error: 192')) {
+    return 'Transaction signature verification failed (Substrate error 192).';
+  }
+  if (fullError.includes('custom error:')) {
+    const match = fullError.match(/custom error:\s*(\d+)/);
+    if (match) {
+      return `Transaction failed: Substrate validation error ${match[1]}`;
+    }
+  }
+
+  // 3. General cleanup: strip "Unexpected error executing/submitting scoped transaction" boilerplate
+  let cleanMsg = e?.message ?? String(e);
+  cleanMsg = cleanMsg.replace(/^unexpected error (executing|submitting) scoped transaction '[^']+':\s*/i, '');
+  return cleanMsg;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+  return hex;
+}
 
 interface PendingRequestResolve {
   id: string;
@@ -120,7 +219,17 @@ type Message =
   | { type: 'RENAME_ACCOUNT'; index: number; name: string }
   | { type: 'REMOVE_ACCOUNT'; index: number }
   | { type: 'PROVING_CHECK'; serializedPreimage: number[]; keyLocation: string; zkConfig: { proverKey: number[]; verifierKey: number[]; zkir: number[] } | null }
-  | { type: 'PROVING_PROVE'; serializedPreimage: number[]; keyLocation: string; overwriteBindingInput?: string; zkConfig: { proverKey: number[]; verifierKey: number[]; zkir: number[] } | null };
+  | { type: 'PROVING_PROVE'; serializedPreimage: number[]; keyLocation: string; overwriteBindingInput?: string; zkConfig: { proverKey: number[]; verifierKey: number[]; zkir: number[] } | null }
+  // Vault (multisig) messages
+  | { type: 'VAULT_LIST' }
+  | { type: 'VAULT_DEPLOY'; threshold: number; signerIdHex: string; name: string }
+  | { type: 'VAULT_JOIN'; contractAddress: string; signerIdHex: string; name: string }
+  | { type: 'VAULT_PROPOSE'; contractAddress: string; destination: string; value: string; calldata: string }
+  | { type: 'VAULT_DEPOSIT'; contractAddress: string; value: string }
+  | { type: 'VAULT_APPROVE'; contractAddress: string; nonce: string }
+  | { type: 'VAULT_EXECUTE'; contractAddress: string; nonce: string }
+  | { type: 'VAULT_REMOVE'; contractAddress: string }
+  | { type: 'VAULT_GET_STATE'; contractAddress: string };
 
 type Response =
   | { type: 'STATUS'; connected: boolean; synced: boolean; networkId: string }
@@ -156,9 +265,25 @@ type Response =
   | { type: 'ACCOUNT_RENAMED' }
   | { type: 'ACCOUNT_REMOVED' }
   | { type: 'PROVING_CHECK_RESULT'; result: (string | undefined)[] }
-  | { type: 'PROVING_PROVE_RESULT'; result: number[] };
+  | { type: 'PROVING_PROVE_RESULT'; result: number[] }
+  // Vault (multisig) responses
+  | { type: 'VAULT_LIST_RESULT'; vaults: import('./lib/config').VaultMeta[] }
+  | { type: 'VAULT_DEPLOYED'; contractAddress: string }
+  | { type: 'VAULT_JOINED'; contractAddress: string }
+  | { type: 'VAULT_TX_SUBMITTED'; txHash: string }
+  | { type: 'VAULT_STATE'; state: any }
+  | { type: 'VAULT_REMOVED' };
 
 const wallet = new WalletManager();
+
+function hexToBytes(hex: string): Uint8Array {
+  const h = hex.startsWith('0x') ? hex.slice(2) : hex;
+  const bytes = new Uint8Array(h.length / 2);
+  for (let i = 0; i < h.length; i += 2) {
+    bytes[i / 2] = parseInt(h.substring(i, i + 2), 16);
+  }
+  return bytes;
+}
 
 self.addEventListener('error', (e) => {
   const msg = e.message ?? e.error?.toString?.() ?? '';
@@ -172,6 +297,19 @@ self.addEventListener('unhandledrejection', (e) => {
     e.preventDefault();
   }
 });
+
+async function startVaultsSync(): Promise<void> {
+  try {
+    const vaults = await wallet.listVaults();
+    console.log(`[Sync] starting background sync for ${vaults.length} vaults`);
+    for (const v of vaults) {
+      await startBackgroundSync(v.contractAddress);
+      // startVaultExecutor(v.contractAddress, wallet);
+    }
+  } catch (e) {
+    console.error('Failed to start vaults background sync:', e);
+  }
+}
 
 async function initWalletFromStorage(): Promise<boolean> {
   await loadConfigOverrides();
@@ -191,6 +329,7 @@ async function initWalletFromStorage(): Promise<boolean> {
   try {
     await wallet.initFromSeed(seed, activeIndex);
     await startBackgroundSync(wallet.address);
+    await startVaultsSync();
     return true;
   } catch (e) {
     console.error('Failed to init wallet from storage:', e);
@@ -277,7 +416,9 @@ async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSende
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
-      return { type: 'ADDRESS', unshielded: wallet.address };
+      const seedHex = wallet.seedHexValue;
+      const signerIdHex = seedHex ? bytesToHex(genSignerId(seedHex)) : '';
+      return { type: 'ADDRESS', unshielded: wallet.address, signerId: signerIdHex };
     }
 
     case 'GET_SYNC_PROGRESS': {
@@ -425,6 +566,7 @@ async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSende
 
         await wallet.destroy();
         stopBackgroundSync();
+        stopAllVaultExecutors();
         await chrome.storage.local.remove([
           STORAGE_KEYS.SEED,
           STORAGE_KEYS.MNEMONIC,
@@ -455,6 +597,7 @@ async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSende
     case 'RESET_WALLET': {
       await wallet.destroy();
       stopBackgroundSync();
+      stopAllVaultExecutors();
       await chrome.storage.local.remove([
         STORAGE_KEYS.SEED,
         STORAGE_KEYS.MNEMONIC,
@@ -873,6 +1016,7 @@ async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSende
       try {
         await wallet.switchAccount(msg.index);
         await startBackgroundSync(wallet.address);
+        await startVaultsSync();
         return { type: 'ACCOUNT_SWITCHED', index: msg.index };
       } catch (e: any) {
         return { type: 'ERROR', message: e.message ?? 'Failed to switch account' };
@@ -906,6 +1050,296 @@ async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSende
         return { type: 'ACCOUNT_REMOVED' };
       } catch (e: any) {
         return { type: 'ERROR', message: e.message ?? 'Failed to remove account' };
+      }
+    }
+
+    // ── Vault (multisig) handlers ──
+
+    case 'VAULT_LIST': {
+      console.log('[VAULT_LIST] Listing vaults');
+      try {
+        const vaults = await wallet.listVaults();
+        console.log(`[VAULT_LIST] Found ${vaults.length} vault(s):`, vaults.map(v => ({ name: v.name, address: v.contractAddress })));
+        return { type: 'VAULT_LIST_RESULT', vaults };
+      } catch (e: any) {
+        console.error('[VAULT_LIST] Failed:', e);
+        return { type: 'ERROR', message: e.message ?? 'Failed to list vaults' };
+      }
+    }
+
+    case 'VAULT_DEPLOY': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      let phase = 'start';
+      try {
+        phase = 'load seed';
+        const seedHex = wallet.seedHexValue;
+        if (!seedHex) throw new Error('No seed loaded');
+
+        phase = 'derive deployer signer id';
+        const deployerSignerId = genSignerId(seedHex);
+        console.log('[VAULT_DEPLOY] Registering signer ID (first 8 bytes):', bytesToHex(deployerSignerId).slice(0, 16));
+        console.log('[VAULT_DEPLOY] Full signer ID hex:', bytesToHex(deployerSignerId));
+
+        phase = 'configure Midnight network id';
+        setNetworkId(resolveConfig().networkId as any);
+
+        phase = 'create vault providers';
+        const providers = await wallet.vaultProviders();
+
+        phase = 'deploy contract';
+        const result = await deployVault(providers, BigInt(msg.threshold), deployerSignerId, seedHex);
+
+        phase = 'save vault metadata';
+        await wallet.saveVault({
+          contractAddress: result.contractAddress,
+          threshold: msg.threshold,
+          signers: [msg.signerIdHex || bytesToHex(deployerSignerId)],
+          name: msg.name,
+          createdAt: Date.now(),
+          networkId: NETWORK_ID,
+        });
+        await startBackgroundSync(result.contractAddress);
+        // startVaultExecutor(result.contractAddress, wallet);
+        return { type: 'VAULT_DEPLOYED', contractAddress: result.contractAddress };
+      } catch (e: any) {
+        console.error('[VAULT_DEPLOY]', phase, e);
+        return { type: 'ERROR', message: `Vault deploy failed during ${phase}: ${friendlyError(e)}` };
+      }
+    }
+
+    case 'VAULT_JOIN': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        await wallet.saveVault({
+          contractAddress: msg.contractAddress,
+          threshold: 0,
+          signers: [msg.signerIdHex],
+          name: msg.name,
+          createdAt: Date.now(),
+          networkId: NETWORK_ID,
+        });
+        await startBackgroundSync(msg.contractAddress);
+        // startVaultExecutor(msg.contractAddress, wallet);
+        return { type: 'VAULT_JOINED', contractAddress: msg.contractAddress };
+      } catch (e: any) {
+        return { type: 'ERROR', message: `Vault join failed: ${friendlyError(e)}` };
+      }
+    }
+
+    case 'VAULT_ADD_SIGNER': {
+      console.log('[VAULT_ADD_SIGNER] Received:', { contractAddress: msg.contractAddress, newSignerIdHex: msg.newSignerIdHex });
+      if (!wallet.isInitialized) {
+        console.warn('[VAULT_ADD_SIGNER] Wallet not initialized');
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const seedHex = wallet.seedHexValue;
+        if (!seedHex) throw new Error('No seed loaded');
+
+        const newSignerId = hexToBytes(msg.newSignerIdHex);
+        if (newSignerId.length !== 32) throw new Error('Signer ID must be exactly 32 bytes (64 hex characters)');
+
+        const providers = await wallet.vaultProviders();
+        console.log('[VAULT_ADD_SIGNER] Calling contract addSigner...');
+        const result = await vaultCall(providers, 'addSigner', [newSignerId], msg.contractAddress, seedHex);
+        console.log('[VAULT_ADD_SIGNER] Success. txHash:', result?.txHash);
+
+        // Also update local vault metadata to include the new signer!
+        const vaults = await wallet.listVaults();
+        const vault = vaults.find(v => v.contractAddress === msg.contractAddress);
+        if (vault) {
+          if (!vault.signers.includes(msg.newSignerIdHex)) {
+            vault.signers.push(msg.newSignerIdHex);
+            await wallet.saveVault(vault);
+          }
+        }
+
+        return { type: 'VAULT_TX_SUBMITTED', txHash: result.txHash ?? 'unknown' };
+      } catch (e: any) {
+        console.error('[VAULT_ADD_SIGNER] Failed:', e?.message, e?.stack);
+        return { type: 'ERROR', message: `Vault addSigner failed: ${friendlyError(e)}` };
+      }
+    }
+
+    case 'VAULT_PROPOSE': {
+      console.log('[VAULT_PROPOSE] Received:', { contractAddress: msg.contractAddress, destination: msg.destination, value: msg.value, calldata: msg.calldata });
+      if (!wallet.isInitialized) {
+        console.warn('[VAULT_PROPOSE] Wallet not initialized');
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const seedHex = wallet.seedHexValue;
+        if (!seedHex) throw new Error('No seed loaded');
+
+        // destination: Bytes<32> — decode from any supported address format
+        const destination = destinationToBytes(msg.destination);
+        console.log('[VAULT_PROPOSE] destination (32 bytes):', Array.from(destination).slice(0, 8).map(b => b.toString(16).padStart(2,'0')).join('') + '...');
+
+        // calldata: Bytes<32> — must be exactly 32 bytes, zero-padded
+        const calldata = new Uint8Array(32);
+        const rawCalldata = msg.calldata && msg.calldata !== '0x' && msg.calldata !== ''
+          ? hexToBytes(msg.calldata.startsWith('0x') ? msg.calldata.slice(2) : msg.calldata)
+          : new Uint8Array(0);
+        calldata.set(rawCalldata.slice(0, 32));
+        console.log('[VAULT_PROPOSE] calldata (32 bytes), input bytes:', rawCalldata.length);
+
+        const value = BigInt(msg.value);
+        console.log('[VAULT_PROPOSE] value:', value.toString());
+
+        const providers = await wallet.vaultProviders();
+        console.log('[VAULT_PROPOSE] Calling contract propose...');
+        const result = await vaultCall(providers, 'propose', [{ bytes: destination }, value, calldata], msg.contractAddress, seedHex);
+        console.log('[VAULT_PROPOSE] Success. txHash:', result?.txHash);
+        return { type: 'VAULT_TX_SUBMITTED', txHash: result.txHash ?? 'unknown' };
+      } catch (e: any) {
+        console.error('[VAULT_PROPOSE] Failed:', e?.message, e?.stack);
+        return { type: 'ERROR', message: `Vault propose failed: ${friendlyError(e)}` };
+      }
+    }
+
+    case 'VAULT_DEPOSIT': {
+      console.log('[VAULT_DEPOSIT] Received:', { contractAddress: msg.contractAddress, value: msg.value });
+      if (!wallet.isInitialized) {
+        console.warn('[VAULT_DEPOSIT] Wallet not initialized');
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const seedHex = wallet.seedHexValue;
+        if (!seedHex) throw new Error('No seed loaded');
+
+        const value = BigInt(msg.value);
+        console.log('[VAULT_DEPOSIT] value:', value.toString());
+
+        const providers = await wallet.vaultProviders();
+        console.log('[VAULT_DEPOSIT] Calling contract deposit...');
+        const result = await vaultCall(providers, 'deposit', [value], msg.contractAddress, seedHex);
+        console.log('[VAULT_DEPOSIT] Success. txHash:', result?.txHash);
+        return { type: 'VAULT_TX_SUBMITTED', txHash: result.txHash ?? 'unknown' };
+      } catch (e: any) {
+        console.error('[VAULT_DEPOSIT] Failed:', e?.message, e?.stack);
+        return { type: 'ERROR', message: `Vault deposit failed: ${friendlyError(e)}` };
+      }
+    }
+
+
+    case 'VAULT_APPROVE': {
+      console.log('[VAULT_APPROVE] Received:', { contractAddress: msg.contractAddress, nonce: msg.nonce });
+      if (!wallet.isInitialized) {
+        console.warn('[VAULT_APPROVE] Wallet not initialized');
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const seedHex = wallet.seedHexValue;
+        if (!seedHex) throw new Error('No seed loaded');
+        const providers = await wallet.vaultProviders();
+        const nonce = BigInt(msg.nonce);
+        console.log('[VAULT_APPROVE] Calling contract approve with nonce:', nonce.toString());
+        const result = await vaultCall(providers, 'approve', [nonce], msg.contractAddress, seedHex);
+        console.log('[VAULT_APPROVE] Success. txHash:', result?.txHash);
+        return { type: 'VAULT_TX_SUBMITTED', txHash: result.txHash ?? 'unknown' };
+      } catch (e: any) {
+        console.error('[VAULT_APPROVE] Failed:', e?.message, e?.stack);
+        return { type: 'ERROR', message: `Vault approve failed: ${friendlyError(e)}` };
+      }
+    }
+
+    case 'VAULT_EXECUTE': {
+      console.log('[VAULT_EXECUTE] Received:', { contractAddress: msg.contractAddress, nonce: msg.nonce });
+      if (!wallet.isInitialized) {
+        console.warn('[VAULT_EXECUTE] Wallet not initialized');
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const seedHex = wallet.seedHexValue;
+        if (!seedHex) throw new Error('No seed loaded');
+        const providers = await wallet.vaultProviders();
+        const nonce = BigInt(msg.nonce);
+        console.log('[VAULT_EXECUTE] Calling contract execute with nonce:', nonce.toString());
+        const result = await vaultCall(providers, 'execute', [nonce], msg.contractAddress, seedHex);
+        console.log('[VAULT_EXECUTE] Success. txHash:', result?.txHash);
+        return { type: 'VAULT_TX_SUBMITTED', txHash: result.txHash ?? 'unknown' };
+      } catch (e: any) {
+        console.error('[VAULT_EXECUTE] Failed:', e?.message, e?.stack);
+        return { type: 'ERROR', message: `Vault execute failed: ${friendlyError(e)}` };
+      }
+    }
+
+    case 'VAULT_REMOVE': {
+      console.log('[VAULT_REMOVE] Removing vault:', msg.contractAddress);
+      try {
+        await wallet.removeVault(msg.contractAddress);
+        stopBackgroundSync(msg.contractAddress);
+        stopVaultExecutor(msg.contractAddress);
+        console.log('[VAULT_REMOVE] Removed successfully');
+        return { type: 'VAULT_REMOVED' };
+      } catch (e: any) {
+        console.error('[VAULT_REMOVE] Failed:', e);
+        return { type: 'ERROR', message: e.message ?? 'Failed to remove vault' };
+      }
+    }
+
+    case 'VAULT_GET_STATE': {
+      console.log('[VAULT_GET_STATE] Querying state for:', msg.contractAddress);
+      if (!wallet.isInitialized) {
+        console.warn('[VAULT_GET_STATE] Wallet not initialized');
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        console.log('[VAULT_GET_STATE] Creating providers...');
+        const providers = await wallet.vaultProviders();
+        console.log('[VAULT_GET_STATE] Querying contract state from indexer...');
+        const state = await queryContractState(providers, msg.contractAddress);
+        if (!state) {
+          console.warn('[VAULT_GET_STATE] No state returned from indexer (contract may not be deployed or indexed yet)');
+          return { type: 'VAULT_STATE', state: null };
+        }
+        console.log('[VAULT_GET_STATE] Raw state received, type:', typeof state, 'has .data:', !!state?.data);
+        const decoded = decodeVaultState(state);
+        console.log('[VAULT_GET_STATE] Decoded state:', {
+          threshold: decoded.threshold?.toString(),
+          proposalNonce: decoded.proposalNonce?.toString(),
+          signerCount: decoded.authorizedSigners?.length,
+          proposalCount: decoded.proposals?.length,
+        });
+        // Chrome extension messaging cannot serialize BigInt or Uint8Array.
+        // Convert everything to plain JSON-safe primitives (strings / string[]).
+        const threshold = typeof decoded.threshold === 'bigint'
+          ? decoded.threshold.toString()
+          : String(decoded.threshold ?? '0');
+        const nonce = typeof decoded.proposalNonce === 'bigint'
+          ? decoded.proposalNonce.toString()
+          : String(decoded.proposalNonce ?? '0');
+        const signers: string[] = [];
+        for (const s of decoded.authorizedSigners) {
+          signers.push(s instanceof Uint8Array ? bytesToHex(s) : String(s));
+        }
+        const proposals = decoded.proposals.map(p => ({
+          nonce: p.nonce.toString(),
+          destination: p.destination instanceof Uint8Array ? bytesToHex(p.destination) : String(p.destination),
+          value: typeof p.value === 'bigint' ? p.value.toString() : String(p.value),
+          executed: p.executed,
+          approvalCount: p.approvalCount,
+        }));
+
+        console.log('[VAULT_GET_STATE] Serialized response - signers:', signers.length, 'proposals:', proposals.length);
+        if (proposals.length > 0) {
+          console.log('[VAULT_GET_STATE] Proposals:', proposals);
+        }
+        
+        const balance = typeof decoded.balance === 'bigint'
+          ? decoded.balance.toString()
+          : String(decoded.balance ?? '0');
+
+        return { type: 'VAULT_STATE', state: { threshold, nonce, signers, proposals, balance } };
+      } catch (e: any) {
+        const msg2 = e?.message ?? String(e);
+        console.error('[VAULT_GET_STATE] Failed:', e?.message);
+        console.error('[VAULT_GET_STATE] Stack:', e?.stack);
+        return { type: 'ERROR', message: `Vault state query failed: ${msg2}` };
       }
     }
 
@@ -996,7 +1430,14 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.runtime.onMessage.addListener(
   (msg: Message, _sender: chrome.runtime.MessageSender, sendResponse: (res: Response) => void) => {
-    handleMessage(msg, _sender).then(sendResponse);
+    handleMessage(msg, _sender)
+      .then(sendResponse)
+      .catch((err: any) => {
+        console.error('[BG] Unhandled error in handleMessage:', err);
+        try {
+          sendResponse({ type: 'ERROR', message: String(err?.message ?? err) });
+        } catch (_) {}
+      });
     return true;
   },
 );
