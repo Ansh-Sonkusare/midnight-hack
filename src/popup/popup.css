@@ -384,6 +384,209 @@ hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
   background-size: 200% 100%;
 }
 
+/* === Approval Overlay === */
+.approval-overlay {
+  position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+  background: var(--bg);
+  z-index: 100;
+  display: flex; flex-direction: column;
+}
+.approval-overlay.hidden { display: none !important; }
+
+.approval-container {
+  display: flex; flex-direction: column;
+  min-height: 500px; height: 100%;
+}
+
+.approval-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.approval-title {
+  font-size: 13px; font-weight: 600;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-count {
+  font-size: 10px; color: var(--text-muted);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-body {
+  flex: 1; padding: 20px 16px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+
+.approval-loading {
+  color: var(--text-muted); font-size: 12px;
+  text-align: center; padding: 40px 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-icon {
+  display: flex; align-items: center; justify-content: center;
+  width: 44px; height: 44px; border-radius: 50%;
+  margin: 0 auto 12px;
+}
+.approval-icon-connect { background: rgba(255,255,255,0.05); color: #bbb; }
+.approval-icon-transfer { background: rgba(255,255,255,0.05); color: #bbb; }
+.approval-icon-sign { background: rgba(255,255,255,0.05); color: #bbb; }
+
+.approval-detail-label {
+  font-size: 9px; font-weight: 600; text-transform: uppercase;
+  letter-spacing: 0.6px; color: var(--text-muted); margin-top: 4px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-detail-value {
+  font-size: 13px; color: var(--text); word-break: break-all;
+  line-height: 1.5;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-origin {
+  font-size: 14px; font-weight: 500;
+  padding: 10px 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  text-align: center;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-data-preview {
+  font-family: 'SF Mono', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  font-size: 11px;
+  padding: 10px 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-dim);
+}
+
+.approval-type-badge {
+  display: inline-block;
+  font-size: 11px; font-weight: 500;
+  padding: 4px 10px;
+  background: #151515;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-dim);
+  font-family: 'SF Mono', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+  align-self: flex-start;
+}
+
+.approval-help {
+  font-size: 11px; color: var(--text-muted); line-height: 1.6;
+  margin-top: 4px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-outputs {
+  display: flex; flex-direction: column; gap: 4px;
+  margin-top: 4px;
+}
+
+.approval-output-item {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  align-items: center;
+}
+
+.approval-output-kind {
+  font-size: 9px; text-transform: uppercase;
+  letter-spacing: 0.5px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: #151515;
+  color: var(--text-dim);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-output-type {
+  font-size: 11px; color: var(--text-dim);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-output-value {
+  font-size: 12px; font-weight: 500; color: var(--text);
+  font-variant-numeric: tabular-nums;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.approval-output-recipient {
+  grid-column: 1 / -1;
+  font-size: 10px; color: var(--text-muted);
+  font-family: 'SF Mono', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace;
+}
+
+.approval-actions {
+  padding: 12px 16px 16px;
+  border-top: 1px solid var(--border);
+  display: flex; gap: 8px;
+}
+.approval-actions.hidden { display: none !important; }
+
+.btn-approval {
+  flex: 1; padding: 12px;
+  border-radius: var(--radius);
+  font-size: 13px; font-weight: 600;
+  cursor: pointer; border: 1px solid transparent;
+  transition: all var(--fast);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  display: flex; align-items: center; justify-content: center;
+  gap: 6px;
+}
+.btn-approval:disabled { opacity: 0.3; cursor: not-allowed; }
+.btn-approval:active { transform: scale(0.98); }
+
+.btn-approval-approve {
+  background: #fff; color: #000; border-color: #fff;
+}
+.btn-approval-approve:hover { background: #ddd; border-color: #ddd; }
+.btn-approval-approve.btn-approval-loading { opacity: 0.7; }
+
+.btn-approval-reject {
+  background: transparent; color: var(--text-dim);
+  border-color: var(--border);
+}
+.btn-approval-reject:hover { border-color: #444; color: var(--text); background: var(--bg-hover); }
+
+/* === dApp Permissions === */
+.dapp-list {
+  display: flex; flex-direction: column; gap: 4px;
+}
+
+.dapp-permission-item {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  gap: 8px;
+}
+
+.dapp-permission-origin {
+  font-size: 11px; color: var(--text-dim);
+  word-break: break-all; flex: 1;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+}
+
+.dapp-permission-revoke {
+  flex-shrink: 0;
+}
+
 /* === Spinner === */
 .spinner {
   display: inline-block; width: 12px; height: 12px;

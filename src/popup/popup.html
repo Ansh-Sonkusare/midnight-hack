@@ -62,6 +62,23 @@
       </button>
     </div>
 
+    <!-- Approval Overlay (shown when pending requests exist) -->
+    <div id="approval-overlay" class="approval-overlay hidden">
+      <div id="approval-container" class="approval-container">
+        <div id="approval-header" class="approval-header">
+          <span id="approval-title" class="approval-title">Action Required</span>
+          <span id="approval-count" class="approval-count"></span>
+        </div>
+        <div id="approval-body" class="approval-body">
+          <div class="approval-loading">Checking for pending requests…</div>
+        </div>
+        <div id="approval-actions" class="approval-actions hidden">
+          <button id="approval-reject-btn" class="btn-approval btn-approval-reject">Reject</button>
+          <button id="approval-approve-btn" class="btn-approval btn-approval-approve">Approve</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Import Prompt (shown when no wallet) -->
     <div id="view-import" hidden>
       <div id="import-view-overlay">
@@ -133,6 +150,16 @@
           <button id="export-btn" class="btn-secondary">Reveal mnemonic</button>
           <p id="export-display" class="mnemonic-display hidden"></p>
           <p id="export-error" class="error-text hidden"></p>
+        </div>
+
+        <hr>
+
+        <div class="settings-section">
+          <h3>Connected dApps</h3>
+          <p class="help-text">dApps that have access to your wallet.</p>
+          <div id="dapp-permissions-list" class="dapp-list"></div>
+          <p id="dapp-permissions-empty" class="help-text">No dApps connected.</p>
+          <p id="dapp-permissions-error" class="error-text hidden"></p>
         </div>
 
         <hr>

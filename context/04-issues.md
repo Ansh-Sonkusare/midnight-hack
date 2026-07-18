@@ -45,68 +45,69 @@
 - The ConnectedAPI v4 spec has `DesiredInput[]` and `DesiredOutput[]` parameters.
 - We need to map between these formats carefully.
 - Shielded transfers require the full `shieldedSecretKeys` and `dustSecretKey`.
-- See `docs/arch/04-transaction-flows.md` for reference implementation.
 
 ### 8. Transaction Deserialization
 - `balanceSealedTransaction` and `balanceUnsealedTransaction` need to deserialize the incoming tx hex correctly.
 - Current `ledger.Transaction.deserialize()` patterns:
   - Sealed (has proof + binding): `deserialize('signature', 'proof', 'binding', bytes)`
   - Unsealed (has proof + PreBinding): `deserialize('signature', 'proof', 'pre-binding', bytes)`
-  - See the "try each variant" pattern in `wallet.ts:278-308`
+- `balanceTransaction` tries all 18 marker combos in order, plus 3 option combos each.
 
-### 8a. Lace Wallet Pattern for balance Methods (from midnight-wallet SDK research)
-- `balanceUnsealedTransaction` → `Transaction<Signature, Proof, PreBinding>` (UnboundTransaction)
-  - Deserialize as `('signature', 'proof', 'pre-binding')`
-  - Call `facade.balanceUnboundTransaction(d, sk, opts)`
-- `balanceSealedTransaction` → `Transaction<Signature, Proof, Binding>` (FinalizedTransaction)
-  - Deserialize as `('signature', 'proof', 'binding')`
-  - Call `facade.balanceFinalizedTransaction(d, sk, opts)`
-- Both use standard `signRecipe` + `finalizeRecipe` flow — no manual intent signing workaround.
-- `signRecipe` correctly dispatches by recipe type:
-  - `UNBOUND_TRANSACTION`: calls `signUnboundTransaction` (uses `proof` marker) for base tx
-  - `UNPROVEN_TRANSACTION`: calls `signUnprovenTransaction` (uses `pre-proof` marker) for tx
-  - `FINALIZED_TRANSACTION`: calls `signUnprovenTransaction` for balancing tx only
-- No need for a custom signIntents workaround — facade handles marker dispatch correctly.
+### 9. DUST Fee Overhead
+- `additionalFeeOverhead` in wallet config was `300_000_000_000_000n` (300 trillion DUST).
+- This meant any wallet with <300T DUST would fail all balance calls with "Insufficient Funds: could not balance dust".
+- **FIXED**: Reduced to `10_000n`. This is a reserve buffer, not actual fee amount.
+- If DUST balance exceeds `additionalFeeOverhead + tx_fee`, balances should succeed.
 
-### 8b. createCheckPayload Error During finalizeTransaction
-- When `finalizeTransaction` is called on the balancing transaction (an `UnprovenTransaction`),
-  `provingService.prove(tx)` is called, which internally calls `transaction.prove(provider, costModel)`.
-- This iterates intents and calls the proof provider's `check`/`prove` methods.
-- The `HttpProverClient` (from `wallet-sdk-capabilities/proving`) calls `ledger.createCheckPayload(serializedPreimage)`
-  in its `check` method.
-- Error `Cannot read properties of undefined (reading 'createCheckPayload')` may occur if:
-  - `ledger` namespace import is undefined (ESM/CJS interop issue in bundled code)
-  - WASM module loading fails for the ledger package
-- This is a known area of fragility — the proving service is called for EVERY balancing tx,
-  even simple shielded transfers. If proving fails, the entire `balanceUnsealedTransaction` fails.
+### 10. DUST UTXO Registration
+- `ensureDustSetup()` checks `state.unshielded.availableCoins[].meta.registeredForDustGeneration`.
+- Only submits a registration tx if NO UTXOs are registered yet.
+- Called from all balance methods and `generateDust()`.
+- Once registered, DUST accrues automatically and should be spendable.
 
-### 9. DUST Auto-Generation in makeTransfer
-- `makeTransfer` needs DUST to pay fees.
-- Current `sendNight()` checks DUST balance and auto-generates if zero (wallet.ts:235-237).
-- Same pattern must be replicated in `makeTransfer()`.
-- Edge case: DUST generation takes time (multiple blocks) — may need to poll or delay.
+### 11. TxRecord.amount is string
+- Was `bigint` originally, but `chrome.storage.local` throws DataCloneError on BigInt.
+- **FIXED** to `string` in all storage paths (SEND_NIGHT handler, fetchUnshieldedHistory).
+- Read-side: `formatNight` handles string input (calls `BigInt(amount)` internally).
+- Null guard added to `formatNight` for corrupt/cached entries.
 
-### 10. Permission Model
+### 12. History Source
+- `GET_HISTORY` handler: tries indexer first (scans last 50 blocks), falls back to facade `getTxHistory()`.
+- `fetchUnshieldedHistory` no longer stores BigInt amounts.
+- Local cache is filtered for entries with valid string amounts.
+- Old corrupted data cleared on extension startup.
+
+### 13. Balance Fallback for "Insufficient Funds"
+- When `balanceUnboundTransaction` throws "Insufficient Funds: could not balance dust", the balance methods now enter the fallback path (bind → `d.bind()` → serialize, or `UNPROVEN_TRANSACTION` recipe + prove).
+- This gets past the balance step but the returned transaction might not have DUST fees, causing `submitTransaction` to fail on the network.
+
+### 14. Balance Option Combos
+Each deserialized transaction is balanced with 3 option combinations:
+1. `{ ttl, tokenKindsToBalance: 'all' }` — balance all token types including DUST
+2. `{ ttl }` — SDK default (may also balance all)
+3. `{ ttl, tokenKindsToBalance: [unshieldedToken().raw] }` — NIGHT only, skip DUST
+
+### 15. Permission Model
 - No auth means anyone can approve any dApp if they have popup access.
 - Permission is origin-based (full URL origin, not page-specific).
 - Revocation is manual via Settings UI.
 - No expiration on permissions.
 - Method-level scoping: we could restrict which methods a dApp can call, but for v1 all methods are allowed once connected.
 
-### 11. Badge Indicator
+### 16. Badge Indicator
 - `chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' })`
 - `chrome.action.setBadgeBackgroundColor({ color: '#FF0000' })`
 - Must clear badge when all pending items resolved.
 - Must handle SW restart (re-read pending from storage on init).
 
-### 12. Testing Strategy
+### 17. Testing Strategy
 - Testing dApp connector requires a real browser or Playwright.
 - Manual testing: open extension + dApp page side by side.
 - Consider adding a test dApp HTML page in `tests/` for end-to-end verification.
 - Background logic can be unit tested with mocked `chrome.*` APIs.
 
 ## SDK Version Constraints
-- `@midnight-ntwrk/ledger-v8` 8.0.3 — transaction building
+- `@midnight-ntwrk/ledger-v8` 8.0.3 → 8.1.0 (upgraded to fix createCheckPayload)
 - `@midnight-ntwrk/wallet-sdk-facade` 3.0.0 — `transferTransaction`, `initSwap`, `balanceFinalizedTransaction`
 - `@midnight-ntwrk/wallet-sdk-shielded` 2.1.0 — shielded address types
 - `@midnight-ntwrk/wallet-sdk-unshielded-wallet` 2.1.0 — `createKeystore`, `InMemoryTransactionHistoryStorage`

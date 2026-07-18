@@ -7,6 +7,64 @@ import { CONFIG, DEV_SEED, STORAGE_KEYS, NETWORK_ID } from './lib/config';
 
 const DAPP_PERMISSIONS_KEY = 'dapp_permissions';
 
+interface PendingRequestResolve {
+  id: string;
+  type: 'CONNECT_DAPP' | 'CONFIRM_TRANSFER' | 'CONFIRM_INTENT' | 'CONFIRM_SIGN' | 'CONFIRM_BALANCE' | 'CONFIRM_SUBMIT';
+  origin: string;
+  data: Record<string, unknown>;
+  timestamp: number;
+  resolve: (approved: boolean) => void;
+  reject: (err: Error) => void;
+}
+
+const pendingRequests = new Map<string, PendingRequestResolve>();
+
+function addPendingRequest(req: Omit<PendingRequestResolve, 'id' | 'timestamp'>): string {
+  const id = `pr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  pendingRequests.set(id, { ...req, id, timestamp: Date.now() });
+  updateBadge();
+  return id;
+}
+
+function removePendingRequest(id: string): void {
+  pendingRequests.delete(id);
+  updateBadge();
+}
+
+function updateBadge(): void {
+  const count = pendingRequests.size;
+  chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' });
+  if (count > 0) {
+    chrome.action.setBadgeBackgroundColor({ color: '#E53935' });
+  }
+}
+
+function getPendingRequestInfo(): Array<{
+  id: string;
+  type: string;
+  origin: string;
+  data: Record<string, unknown>;
+  timestamp: number;
+}> {
+  const info: Array<{
+    id: string;
+    type: string;
+    origin: string;
+    data: Record<string, unknown>;
+    timestamp: number;
+  }> = [];
+  for (const [id, req] of pendingRequests) {
+    info.push({
+      id,
+      type: req.type,
+      origin: req.origin,
+      data: req.data,
+      timestamp: req.timestamp,
+    });
+  }
+  return info;
+}
+
 type Message =
   | { type: 'GET_STATUS' }
   | { type: 'GET_BALANCE' }
@@ -32,7 +90,10 @@ type Message =
   | { type: 'DISCONNECT_DAPP'; origin: string }
   | { type: 'LIST_DAPP_PERMISSIONS' }
   | { type: 'REVOKE_DAPP_PERMISSION'; origin: string }
-  | { type: 'APPROVE_DAPP_ORIGIN'; origin: string };
+  | { type: 'APPROVE_DAPP_ORIGIN'; origin: string }
+  | { type: 'LIST_PENDING_REQUESTS' }
+  | { type: 'APPROVE_PENDING_REQUEST'; id: string }
+  | { type: 'REJECT_PENDING_REQUEST'; id: string };
 
 type Response =
   | { type: 'STATUS'; connected: boolean; synced: boolean; networkId: string }
@@ -56,7 +117,8 @@ type Response =
   | { type: 'DAPP_CONNECTED'; apiVersion: string }
   | { type: 'DAPP_DISCONNECTED' }
   | { type: 'DAPP_PERMISSIONS'; origins: string[] }
-  | { type: 'DAPP_ACCESS_DENIED'; origin: string };
+  | { type: 'DAPP_ACCESS_DENIED'; origin: string }
+  | { type: 'PENDING_REQUESTS'; requests: Array<{ id: string; type: string; origin: string; data: Record<string, unknown>; timestamp: number }> };
 
 const wallet = new WalletManager();
 
@@ -99,7 +161,40 @@ async function revokeDAppPermission(origin: string): Promise<void> {
   await chrome.storage.local.set({ [DAPP_PERMISSIONS_KEY]: filtered });
 }
 
-async function handleMessage(msg: Message): Promise<Response> {
+function parseTxInfo(txHex: string): { type: string; circuit?: string; details: string } {
+  try {
+    const decoded = Buffer.from(txHex, 'hex').toString('utf-8');
+    const txMatch = decoded.match(/^midnight:transaction\[v\d+\]\(([^)]+)\)/);
+    if (txMatch) {
+      const types = txMatch[1].split(',').map((t) => t.trim());
+      const circuitMatch = decoded.match(/circuit\s*:\s*"([^"]+)"/);
+      const ledgerMatch = decoded.match(/ledger\s*:\s*"([^"]+)"/);
+      const fnMatch = decoded.match(/fn\s*:\s*"([^"]+)"/);
+      if (fnMatch) {
+        return { type: 'Contract call', circuit: fnMatch[1], details: `Calling ${fnMatch[1]} on contract` };
+      }
+      if (circuitMatch) {
+        return { type: 'Contract call', circuit: circuitMatch[1], details: `Circuit: ${circuitMatch[1]}` };
+      }
+      return { type: types.join(', '), details: `Transaction with types: ${types.join(', ')}` };
+    }
+    if (decoded.includes('deploy') || decoded.includes('contract')) {
+      return { type: 'Contract deployment', details: 'Contract deployment transaction' };
+    }
+    return { type: 'Unknown', details: `Raw transaction (${txHex.length} bytes)` };
+  } catch {
+    return { type: 'Unknown', details: `Raw transaction (${txHex.length} bytes)` };
+  }
+}
+
+function getOrigin(sender?: chrome.runtime.MessageSender): string {
+  if (sender?.url) {
+    try { return new URL(sender.url).origin; } catch {}
+  }
+  return 'dapp';
+}
+
+async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSender): Promise<Response> {
   switch (msg.type) {
     case 'GET_STATUS': {
       return {
@@ -264,92 +359,231 @@ async function handleMessage(msg: Message): Promise<Response> {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
-      try {
-        const signature = await wallet.signData(Buffer.from(msg.data, 'utf-8'));
-        return {
-          type: 'DATA_SIGNED',
-          signature,
-          publicKey: wallet.address,
-        };
-      } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Signing failed' };
-      }
+      const signOrigin = getOrigin(_sender);
+      return new Promise<Response>((outerResolve) => {
+        const preview = msg.data.length > 80 ? msg.data.slice(0, 80) + '…' : msg.data;
+        addPendingRequest({
+          type: 'CONFIRM_SIGN',
+          origin: signOrigin,
+          data: { dataPreview: preview, dataLength: msg.data.length },
+          resolve: async (approved: boolean) => {
+            if (!approved) {
+              outerResolve({ type: 'ERROR', message: 'Signing rejected by user' });
+              return;
+            }
+            try {
+              const signature = await wallet.signData(Buffer.from(msg.data, 'utf-8'));
+              outerResolve({
+                type: 'DATA_SIGNED',
+                signature,
+                publicKey: wallet.address,
+              });
+            } catch (e: any) {
+              outerResolve({ type: 'ERROR', message: e.message ?? 'Signing failed' });
+            }
+          },
+          reject: (err: Error) => {
+            outerResolve({ type: 'ERROR', message: err.message ?? 'Sign request cancelled' });
+          },
+        });
+      });
     }
 
     case 'BALANCE_TRANSACTION': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
-      try {
-        const tx = await wallet.balanceTransaction(msg.tx);
-        return { type: 'TX_BALANCED', tx };
-      } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Balance failed' };
-      }
+      const origin = getOrigin(_sender);
+      const txInfo = parseTxInfo(msg.tx);
+      return new Promise<Response>((outerResolve) => {
+        addPendingRequest({
+          type: 'CONFIRM_BALANCE',
+          origin,
+          data: { action: 'balance', txInfo, txLength: msg.tx.length },
+          resolve: async (approved: boolean) => {
+            if (!approved) {
+              outerResolve({ type: 'ERROR', message: 'Balance rejected by user' });
+              return;
+            }
+            try {
+              const tx = await wallet.balanceTransaction(msg.tx);
+              outerResolve({ type: 'TX_BALANCED', tx });
+            } catch (e: any) {
+              outerResolve({ type: 'ERROR', message: e.message ?? 'Balance failed' });
+            }
+          },
+          reject: (err: Error) => {
+            outerResolve({ type: 'ERROR', message: err.message ?? 'Balance request cancelled' });
+          },
+        });
+      });
     }
 
     case 'BALANCE_UNSEALED_TRANSACTION': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
-      try {
-        const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
-        const result = await wallet.balanceUnsealedTransaction(msg.tx, ttl ? { ttl } : undefined);
-        return { type: 'TX_BALANCED', tx: result.tx };
-      } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Balance failed' };
-      }
+      const origin2 = getOrigin(_sender);
+      const txInfo2 = parseTxInfo(msg.tx);
+      return new Promise<Response>((outerResolve) => {
+        addPendingRequest({
+          type: 'CONFIRM_BALANCE',
+          origin: origin2,
+          data: { action: 'balanceUnsealed', txInfo: txInfo2, txLength: msg.tx.length },
+          resolve: async (approved: boolean) => {
+            if (!approved) {
+              outerResolve({ type: 'ERROR', message: 'Balance rejected by user' });
+              return;
+            }
+            try {
+              const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
+              const result = await wallet.balanceUnsealedTransaction(msg.tx, ttl ? { ttl } : undefined);
+              outerResolve({ type: 'TX_BALANCED', tx: result.tx });
+            } catch (e: any) {
+              outerResolve({ type: 'ERROR', message: e.message ?? 'Balance failed' });
+            }
+          },
+          reject: (err: Error) => {
+            outerResolve({ type: 'ERROR', message: err.message ?? 'Balance request cancelled' });
+          },
+        });
+      });
     }
 
     case 'SUBMIT_TRANSACTION': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
-      try {
-        const txHash = await wallet.submitTransaction(msg.tx);
-        return { type: 'TX_SUBMITTED', txHash };
-      } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Submit failed' };
-      }
+      const origin6 = getOrigin(_sender);
+      const txInfo6 = parseTxInfo(msg.tx);
+      return new Promise<Response>((outerResolve) => {
+        addPendingRequest({
+          type: 'CONFIRM_SUBMIT',
+          origin: origin6,
+          data: { txInfo: txInfo6, txLength: msg.tx.length },
+          resolve: async (approved: boolean) => {
+            if (!approved) {
+              outerResolve({ type: 'ERROR', message: 'Submit rejected by user' });
+              return;
+            }
+            try {
+              const txHash = await wallet.submitTransaction(msg.tx);
+              outerResolve({ type: 'TX_SUBMITTED', txHash });
+            } catch (e: any) {
+              outerResolve({ type: 'ERROR', message: e.message ?? 'Submit failed' });
+            }
+          },
+          reject: (err: Error) => {
+            outerResolve({ type: 'ERROR', message: err.message ?? 'Submit request cancelled' });
+          },
+        });
+      });
     }
 
     case 'MAKE_TRANSFER': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
-      try {
-        const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
-        const result = await wallet.makeTransfer(msg.outputs, ttl ? { ttl } : undefined);
-        return { type: 'TX_CREATED', tx: result.tx };
-      } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Transfer failed' };
-      }
+      const origin4 = getOrigin(_sender);
+      return new Promise<Response>((outerResolve) => {
+        addPendingRequest({
+          type: 'CONFIRM_TRANSFER',
+          origin: origin4,
+          data: {
+            summary: msg.outputs.map((o) => ({
+              kind: o.kind,
+              type: o.type,
+              recipient: o.recipient,
+              value: o.value.toString(),
+            })),
+          },
+          resolve: async (approved: boolean) => {
+            if (!approved) {
+              outerResolve({ type: 'ERROR', message: 'Transaction rejected by user' });
+              return;
+            }
+            try {
+              const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
+              const result = await wallet.makeTransfer(msg.outputs, ttl ? { ttl } : undefined);
+              outerResolve({ type: 'TX_CREATED', tx: result.tx });
+            } catch (e: any) {
+              outerResolve({ type: 'ERROR', message: e.message ?? 'Transfer failed' });
+            }
+          },
+          reject: (err: Error) => {
+            outerResolve({ type: 'ERROR', message: err.message ?? 'Transfer request cancelled' });
+          },
+        });
+      });
     }
 
     case 'MAKE_INTENT': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
-      try {
-        const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
-        const result = await wallet.makeIntent(msg.inputs, msg.outputs, ttl ? { ttl } : undefined);
-        return { type: 'TX_CREATED', tx: result.tx };
-      } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Intent failed' };
-      }
+      const origin5 = getOrigin(_sender);
+      return new Promise<Response>((outerResolve) => {
+        addPendingRequest({
+          type: 'CONFIRM_INTENT',
+          origin: origin5,
+          data: {
+            inputs: msg.inputs.map((i) => ({ kind: i.kind, type: i.type, value: i.value.toString() })),
+            outputs: msg.outputs.map((o) => ({
+              kind: o.kind,
+              type: o.type,
+              recipient: o.recipient,
+              value: o.value.toString(),
+            })),
+          },
+          resolve: async (approved: boolean) => {
+            if (!approved) {
+              outerResolve({ type: 'ERROR', message: 'Intent rejected by user' });
+              return;
+            }
+            try {
+              const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
+              const result = await wallet.makeIntent(msg.inputs, msg.outputs, ttl ? { ttl } : undefined);
+              outerResolve({ type: 'TX_CREATED', tx: result.tx });
+            } catch (e: any) {
+              outerResolve({ type: 'ERROR', message: e.message ?? 'Intent failed' });
+            }
+          },
+          reject: (err: Error) => {
+            outerResolve({ type: 'ERROR', message: err.message ?? 'Intent request cancelled' });
+          },
+        });
+      });
     }
 
     case 'BALANCE_SEALED_TRANSACTION': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
-      try {
-        const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
-        const result = await wallet.balanceSealedTransaction(msg.tx, ttl ? { ttl } : undefined);
-        return { type: 'TX_BALANCED', tx: result.tx };
-      } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Balance failed' };
-      }
+      const origin3 = getOrigin(_sender);
+      const txInfo3 = parseTxInfo(msg.tx);
+      return new Promise<Response>((outerResolve) => {
+        addPendingRequest({
+          type: 'CONFIRM_BALANCE',
+          origin: origin3,
+          data: { action: 'balanceSealed', txInfo: txInfo3, txLength: msg.tx.length },
+          resolve: async (approved: boolean) => {
+            if (!approved) {
+              outerResolve({ type: 'ERROR', message: 'Balance rejected by user' });
+              return;
+            }
+            try {
+              const ttl = msg.options?.ttl ? new Date(msg.options.ttl) : undefined;
+              const result = await wallet.balanceSealedTransaction(msg.tx, ttl ? { ttl } : undefined);
+              outerResolve({ type: 'TX_BALANCED', tx: result.tx });
+            } catch (e: any) {
+              outerResolve({ type: 'ERROR', message: e.message ?? 'Balance failed' });
+            }
+          },
+          reject: (err: Error) => {
+            outerResolve({ type: 'ERROR', message: err.message ?? 'Balance request cancelled' });
+          },
+        });
+      });
     }
 
     case 'GET_TX_HISTORY': {
@@ -369,12 +603,33 @@ async function handleMessage(msg: Message): Promise<Response> {
     }
 
     case 'CONNECT_DAPP': {
-      try {
-        await approveDAppOrigin(msg.origin);
-        return { type: 'DAPP_CONNECTED', apiVersion: '4.0.1' };
-      } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Connect failed' };
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
       }
+      const dappOrigin = msg.origin || getOrigin(_sender);
+      const origins = await getApprovedOrigins();
+      if (origins.includes(dappOrigin)) {
+        return { type: 'DAPP_CONNECTED', apiVersion: '4.0.1' };
+      }
+      return new Promise<Response>((outerResolve) => {
+        addPendingRequest({
+          type: 'CONNECT_DAPP',
+          origin: dappOrigin,
+          data: { origin: dappOrigin },
+          resolve: (approved: boolean) => {
+            if (approved) {
+              approveDAppOrigin(dappOrigin).then(() => {
+                outerResolve({ type: 'DAPP_CONNECTED', apiVersion: '4.0.1' });
+              });
+            } else {
+              outerResolve({ type: 'DAPP_ACCESS_DENIED', origin: dappOrigin });
+            }
+          },
+          reject: (err: Error) => {
+            outerResolve({ type: 'ERROR', message: err.message ?? 'Connection request cancelled' });
+          },
+        });
+      });
     }
 
     case 'DISCONNECT_DAPP': {
@@ -412,6 +667,30 @@ async function handleMessage(msg: Message): Promise<Response> {
         return { type: 'ERROR', message: e.message ?? 'Approval failed' };
       }
     }
+
+    case 'LIST_PENDING_REQUESTS': {
+      return { type: 'PENDING_REQUESTS', requests: getPendingRequestInfo() };
+    }
+
+    case 'APPROVE_PENDING_REQUEST': {
+      const pr = pendingRequests.get(msg.id);
+      if (!pr) {
+        return { type: 'ERROR', message: 'Pending request not found or already resolved' };
+      }
+      removePendingRequest(msg.id);
+      pr.resolve(true);
+      return { type: 'STATUS', connected: true, synced: true, networkId: 'undeployed' };
+    }
+
+    case 'REJECT_PENDING_REQUEST': {
+      const pr2 = pendingRequests.get(msg.id);
+      if (!pr2) {
+        return { type: 'ERROR', message: 'Pending request not found or already resolved' };
+      }
+      removePendingRequest(msg.id);
+      pr2.reject(new Error('Request rejected by user'));
+      return { type: 'STATUS', connected: true, synced: true, networkId: 'undeployed' };
+    }
   }
 }
 
@@ -426,7 +705,13 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.runtime.onMessage.addListener(
   (msg: Message, _sender: chrome.runtime.MessageSender, sendResponse: (res: Response) => void) => {
-    handleMessage(msg).then(sendResponse);
+    handleMessage(msg, _sender).then(sendResponse);
     return true;
   },
 );
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === 'popup') {
+    port.onDisconnect.addListener(() => {});
+  }
+});

@@ -1,59 +1,33 @@
 # TODO List
 
-## Phase 1 — WalletManager (`src/lib/wallet.ts`)
+## Balance Flow Fixes (Current)
+- [x] `ensureDustSetup` — new private method, checks `registeredForDustGeneration`, only registers if not
+- [x] `generateDust` — refactored to use `ensureDustSetup`, no longer short-circuits on `currentDust > 0`
+- [x] Balance opts: tries `{ttl, all}` → `{ttl}` → `{ttl, [NIGHT]}` for each marker combo
+- [x] Insufficient Funds fallback in balanceTransaction and balanceUnsealedTransaction
+- [x] `additionalFeeOverhead` reduced from 300T to 10k
+- [ ] Fix submitTransaction after balance fallback (transaction still rejects on network)
 
-### makeTransfer
-- [ ] Add `DesiredOutput` and `TransferOptions` types
-- [ ] Implement `makeTransfer()` wrapping `transferTransaction` + sign + finalize + serialize
-- [ ] Handle both shielded and unshielded output types
-- [ ] Auto-generate DUST if balance is zero
-- [ ] Return `{ tx: string }` hex
+## TxRecord / chrome.storage BigInt Fix
+- [x] `TxRecord.amount` changed from `bigint`→`string`
+- [x] `fetchUnshieldedHistory` stores raw string (not `BigInt(incoming.value)`)
+- [x] History filter in fetchUnshieldedHistory: drops entries without string amounts
+- [x] Startup migration: clears old corrupted TX history
+- [x] `formatNight` null-safe guard
 
-### makeIntent
-- [ ] Add `DesiredInput`, `DesiredOutput`, `IntentOptions` types
-- [ ] Implement `makeIntent()` wrapping `initSwap` + sign + finalize + serialize
-- [ ] Handle combined shielded+unshielded inputs/outputs
-- [ ] Return `{ tx: string }` hex
+## Indexer History Fix
+- [x] `queryLatestTransactions` → scans last 50 blocks instead of 1
+- [x] History tab falls back to facade `getTxHistory()` when indexer returns nothing
 
-### balanceSealedTransaction
-- [ ] Implement wrapping `balanceFinalizedTransaction`
-- [ ] Handle deserialization with 'binding' type params
-- [ ] Return `{ tx: string }` hex
+## Popup UI Improvements
+- [x] Seed import section (separate hex seed input + validation)
+- [x] Sync status indicator `(syncing…)` with pulse animation
+- [x] `formatNight` null-safe
 
-### getTxHistory
-- [ ] Use facade `transactionHistory$` observable
-- [ ] Support pagination (page, size)
-- [ ] Map to `HistoryEntry[]` format
-
-### getConnectionStatus
-- [ ] Read facade state for sync status
-- [ ] Return `{ connected: boolean, synced: boolean, networkId: string }`
-
-## Phase 2 — Permission System
-
-- [ ] Design storage schema for origin permissions
-- [ ] Implement permission check interceptor
-- [ ] Add `CONNECT_DAPP` flow
-- [ ] Add pending request queue (in-memory Map)
-- [ ] Add badge indicator
-- [ ] Add `DISCONNECT_DAPP`, `REVOKE_DAPP`, `LIST_DAPP_PERMISSIONS` handlers
-
-## Phase 3 — Inpage + Content
-
-- [ ] Rewrite inpage.ts with full `ConnectedAPI` class
-- [ ] Add all 17 methods as proxy functions
-- [ ] Update content.ts method map
-- [ ] Implement `connect()` with permission check
-
-## Phase 4 — Popup UI
-
-- [ ] Connection approval HTML/CSS/JS
-- [ ] Tx confirmation HTML/CSS/JS
-- [ ] Permissions management section in Settings
-- [ ] Badge count display logic
-
-## Known Issues (To Track)
-- [ ] makeIntent requires understanding `CombinedSwapInputs` format from SDK
-- [ ] Transaction history requires `@midnight-ntwrk/wallet-sdk-unshielded-wallet` types for history entries
-- [ ] Async confirmation flow needs careful Promise management to avoid leaks
-- [ ] Popup must refresh pending items on every open
+## Backlog
+- [ ] Pending request queue for async approvals (Phase 3)
+- [ ] Badge indicator for pending actions (Phase 3)
+- [ ] Connection approval dialog (Phase 4)
+- [ ] Tx confirmation dialog (Phase 4)
+- [ ] Permissions management in Settings tab (Phase 4)
+- [ ] `hintUsage(methodNames)` — noop stub for ConnectedAPI compliance

@@ -129,6 +129,282 @@ async function refreshHistory() {
   }
 }
 
+// --- Approval Flow ---
+
+let pendingRequests = [];
+let currentApprovalIndex = -1;
+
+function getCurrentPending() {
+  return pendingRequests[currentApprovalIndex] ?? null;
+}
+
+function renderApproval() {
+  const overlay = $('#approval-overlay');
+  const container = $('#approval-container');
+  const body = $('#approval-body');
+  const actions = $('#approval-actions');
+  const title = $('#approval-title');
+  const count = $('#approval-count');
+
+  if (pendingRequests.length === 0) {
+    overlay.classList.add('hidden');
+    return;
+  }
+
+  overlay.classList.remove('hidden');
+  const req = getCurrentPending();
+  if (!req) {
+    body.innerHTML = '<div class="approval-loading">No pending request.</div>';
+    actions.classList.add('hidden');
+    return;
+  }
+
+  actions.classList.remove('hidden');
+  count.textContent = `${currentApprovalIndex + 1} of ${pendingRequests.length}`;
+
+  switch (req.type) {
+    case 'CONNECT_DAPP':
+      title.textContent = 'Connect dApp';
+      body.innerHTML = `
+        <div class="approval-icon approval-icon-connect">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        </div>
+        <p class="approval-detail-label">Origin</p>
+        <p class="approval-detail-value approval-origin">${escapeHtml(req.origin)}</p>
+        <p class="approval-help">This dApp is requesting access to your wallet.</p>
+      `;
+      break;
+
+    case 'CONFIRM_TRANSFER':
+      title.textContent = 'Confirm Transfer';
+      body.innerHTML = `
+        <div class="approval-icon approval-icon-transfer">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="5 12 12 5 19 12"/></svg>
+        </div>
+        <p class="approval-detail-label">Origin</p>
+        <p class="approval-detail-value approval-origin">${escapeHtml(req.origin)}</p>
+        <p class="approval-detail-label">Transfer Details</p>
+        <div class="approval-outputs">
+          ${(req.data.summary || [])
+            .map(
+              (o) => `
+            <div class="approval-output-item">
+              <span class="approval-output-kind">${escapeHtml(o.kind)}</span>
+              <span class="approval-output-type">${escapeHtml(o.type)}</span>
+              <span class="approval-output-value">${formatNight(o.value)}</span>
+              <span class="approval-output-recipient mono">${truncateAddress(o.recipient)}</span>
+            </div>`,
+            )
+            .join('')}
+        </div>
+      `;
+      break;
+
+    case 'CONFIRM_INTENT':
+      title.textContent = 'Confirm Intent';
+      body.innerHTML = `
+        <div class="approval-icon approval-icon-transfer">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </div>
+        <p class="approval-detail-label">Origin</p>
+        <p class="approval-detail-value approval-origin">${escapeHtml(req.origin)}</p>
+        <p class="approval-detail-label">Intent Details</p>
+        <p class="approval-help">Inputs: ${(req.data.inputs || []).length} | Outputs: ${(req.data.outputs || []).length}</p>
+        <div class="approval-outputs">
+          ${(req.data.outputs || [])
+            .map(
+              (o) => `
+            <div class="approval-output-item">
+              <span class="approval-output-kind">${escapeHtml(o.kind)}</span>
+              <span class="approval-output-type">${escapeHtml(o.type)}</span>
+              <span class="approval-output-value">${formatNight(o.value)}</span>
+            </div>`,
+            )
+            .join('')}
+        </div>
+      `;
+      break;
+
+    case 'CONFIRM_SIGN':
+      title.textContent = 'Sign Data';
+      body.innerHTML = `
+        <div class="approval-icon approval-icon-sign">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>
+        </div>
+        <p class="approval-detail-label">Origin</p>
+        <p class="approval-detail-value approval-origin">${escapeHtml(req.origin)}</p>
+        <p class="approval-detail-label">Data to sign</p>
+        <p class="approval-detail-value approval-data-preview mono">${escapeHtml(req.data.dataPreview)}</p>
+        <p class="approval-help">Length: ${req.data.dataLength} bytes</p>
+      `;
+      break;
+
+    case 'CONFIRM_BALANCE':
+      title.textContent = 'Confirm Balance Transaction';
+      var txType = req.data.txInfo ? escapeHtml(req.data.txInfo.type) : 'Unknown';
+      var txCircuit = req.data.txInfo && req.data.txInfo.circuit ? escapeHtml(req.data.txInfo.circuit) : null;
+      var txDetails = req.data.txInfo ? escapeHtml(req.data.txInfo.details) : 'Raw transaction';
+      body.innerHTML = `
+        <div class="approval-icon approval-icon-transfer">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+        </div>
+        <p class="approval-detail-label">Origin</p>
+        <p class="approval-detail-value approval-origin">${escapeHtml(req.origin)}</p>
+        <p class="approval-detail-label">Action</p>
+        <p class="approval-detail-value">Balance transaction (add fees & prepare)</p>
+        <p class="approval-detail-label">Transaction Type</p>
+        <p class="approval-detail-value approval-type-badge">${txType}</p>
+        ${txCircuit ? `<p class="approval-detail-label">Circuit</p><p class="approval-detail-value">${txCircuit}</p>` : ''}
+        <p class="approval-detail-label">Details</p>
+        <p class="approval-detail-value mono" style="font-size:11px;color:var(--text-dim)">${txDetails}</p>
+        <p class="approval-help">Size: ${req.data.txLength} bytes</p>
+      `;
+      break;
+
+    case 'CONFIRM_SUBMIT':
+      title.textContent = 'Confirm Submit Transaction';
+      var subTxType = req.data.txInfo ? escapeHtml(req.data.txInfo.type) : 'Unknown';
+      var subCircuit = req.data.txInfo && req.data.txInfo.circuit ? escapeHtml(req.data.txInfo.circuit) : null;
+      var subDetails = req.data.txInfo ? escapeHtml(req.data.txInfo.details) : 'Raw transaction';
+      body.innerHTML = `
+        <div class="approval-icon approval-icon-transfer">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+        </div>
+        <p class="approval-detail-label">Origin</p>
+        <p class="approval-detail-value approval-origin">${escapeHtml(req.origin)}</p>
+        <p class="approval-detail-label">Action</p>
+        <p class="approval-detail-value">Submit transaction to network</p>
+        <p class="approval-detail-label">Transaction Type</p>
+        <p class="approval-detail-value approval-type-badge">${subTxType}</p>
+        ${subCircuit ? `<p class="approval-detail-label">Circuit</p><p class="approval-detail-value">${subCircuit}</p>` : ''}
+        <p class="approval-detail-label">Details</p>
+        <p class="approval-detail-value mono" style="font-size:11px;color:var(--text-dim)">${subDetails}</p>
+        <p class="approval-help">Size: ${req.data.txLength} bytes. This will submit the transaction to the network.</p>
+      `;
+      break;
+
+    default:
+      title.textContent = 'Unknown Request';
+      body.innerHTML = `<p class="approval-help">Unknown request type: ${escapeHtml(req.type)}</p>`;
+  }
+}
+
+function escapeHtml(str) {
+  if (str == null) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
+async function checkPendingRequests() {
+  const res = await sendMessage({ type: 'LIST_PENDING_REQUESTS' });
+  if (res.type === 'PENDING_REQUESTS') {
+    pendingRequests = res.requests;
+    currentApprovalIndex = pendingRequests.length > 0 ? 0 : -1;
+    renderApproval();
+  }
+}
+
+$('#approval-approve-btn').addEventListener('click', async () => {
+  const req = getCurrentPending();
+  if (!req) return;
+
+  const btn = $('#approval-approve-btn');
+  const rejectBtn = $('#approval-reject-btn');
+  btn.disabled = true;
+  rejectBtn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Approving...';
+  btn.classList.add('btn-approval-loading');
+
+  const res = await sendMessage({ type: 'APPROVE_PENDING_REQUEST', id: req.id });
+
+  btn.disabled = false;
+  rejectBtn.disabled = false;
+  btn.textContent = 'Approve';
+  btn.classList.remove('btn-approval-loading');
+
+  if (res.type === 'ERROR') {
+    return;
+  }
+
+  pendingRequests.splice(currentApprovalIndex, 1);
+  if (currentApprovalIndex >= pendingRequests.length) {
+    currentApprovalIndex = pendingRequests.length - 1;
+  }
+  renderApproval();
+  if (pendingRequests.length === 0) {
+    await refreshAll();
+  }
+});
+
+$('#approval-reject-btn').addEventListener('click', async () => {
+  const req = getCurrentPending();
+  if (!req) return;
+
+  const btn = $('#approval-reject-btn');
+  const approveBtn = $('#approval-approve-btn');
+  btn.disabled = true;
+  approveBtn.disabled = true;
+  btn.textContent = 'Rejecting...';
+
+  await sendMessage({ type: 'REJECT_PENDING_REQUEST', id: req.id });
+
+  btn.disabled = false;
+  approveBtn.disabled = false;
+  btn.textContent = 'Reject';
+
+  pendingRequests.splice(currentApprovalIndex, 1);
+  if (currentApprovalIndex >= pendingRequests.length) {
+    currentApprovalIndex = pendingRequests.length - 1;
+  }
+  renderApproval();
+  if (pendingRequests.length === 0) {
+    await refreshAll();
+  }
+});
+
+// --- Permissions Management ---
+
+async function refreshPermissions() {
+  const list = $('#dapp-permissions-list');
+  const empty = $('#dapp-permissions-empty');
+  const err = $('#dapp-permissions-error');
+  err.classList.add('hidden');
+
+  const res = await sendMessage({ type: 'LIST_DAPP_PERMISSIONS' });
+  if (res.type === 'DAPP_PERMISSIONS') {
+    if (res.origins.length === 0) {
+      list.innerHTML = '';
+      empty.style.display = '';
+      return;
+    }
+    empty.style.display = 'none';
+    list.innerHTML = res.origins
+      .map(
+        (origin) => `
+      <div class="dapp-permission-item">
+        <span class="dapp-permission-origin">${escapeHtml(origin)}</span>
+        <button class="dapp-permission-revoke btn-sm btn-danger" data-origin="${escapeHtml(origin)}">Revoke</button>
+      </div>`,
+      )
+      .join('');
+
+    list.querySelectorAll('.dapp-permission-revoke').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const origin = btn.dataset.origin;
+        await sendMessage({ type: 'REVOKE_DAPP_PERMISSION', origin });
+        await refreshPermissions();
+      });
+    });
+  } else if (res.type === 'ERROR') {
+    err.textContent = res.message;
+    err.classList.remove('hidden');
+  }
+}
+
 async function checkWallet() {
   const res = await sendMessage({ type: 'GET_STATUS' });
   hasWallet = res.type === 'STATUS' && res.connected;
@@ -149,8 +425,12 @@ async function checkWallet() {
   actionBar.style.display = '';
   balanceCard.style.display = '';
   content.style.display = '';
-  switchTab('send');
-  await refreshAll();
+
+  await checkPendingRequests();
+  if (pendingRequests.length === 0) {
+    switchTab('send');
+    await refreshAll();
+  }
 }
 
 // --- Tab switching ---
@@ -165,6 +445,7 @@ $$('.action-btn').forEach((btn) => {
       $('#export-error').classList.add('hidden');
       $('#dust-result').classList.add('hidden');
       $('#dust-status').textContent = '';
+      refreshPermissions();
     }
   });
 });
