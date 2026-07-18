@@ -13,7 +13,8 @@ import {
   UnshieldedWallet,
 } from '@midnight-ntwrk/wallet-sdk-unshielded-wallet';
 import { UnshieldedAddress, MidnightBech32m, ShieldedAddress } from '@midnight-ntwrk/wallet-sdk-address-format';
-import { CONFIG, NETWORK_ID } from './config';
+import { resolveConfig, NETWORK_ID, STORAGE_KEYS } from './config';
+import type { AccountMeta } from './config';
 
 function hexToBytes(hex: string): Uint8Array {
   const h = hex.startsWith('0x') ? hex.slice(2) : hex;
@@ -22,6 +23,24 @@ function hexToBytes(hex: string): Uint8Array {
     bytes[i / 2] = parseInt(h.substring(i, i + 2), 16);
   }
   return bytes;
+}
+
+function randomAccountName(): string {
+  const adjectives = [
+    'Bold', 'Calm', 'Dark', 'Fast', 'Grand', 'Hidden', 'Iron', 'Jade',
+    'Keen', 'Lunar', 'Misty', 'Noble', 'Oak', 'Pale', 'Quiet', 'Rapid',
+    'Silk', 'Steel', 'Swift', 'Wild', 'Amber', 'Bright', 'Crystal', 'Deep',
+    'Echo', 'Frost', 'Golden', 'Hollow', 'Ivory', 'Kind', 'Lucid', 'Mellow',
+  ];
+  const nouns = [
+    'Axe', 'Bear', 'Cave', 'Dawn', 'Edge', 'Fang', 'Glen', 'Hawk',
+    'Isle', 'Jade', 'Key', 'Lion', 'Mist', 'Nest', 'Onyx', 'Peak',
+    'Quill', 'Reef', 'Star', 'Tide', 'Urn', 'Vale', 'Wolf', 'Yard',
+    'Arc', 'Bloom', 'Crag', 'Dune', 'Ember', 'Flux', 'Gust', 'Harbor',
+  ];
+  const adj = adjectives[Math.floor(Math.random() * adjectives.length)];
+  const noun = nouns[Math.floor(Math.random() * nouns.length)];
+  return `${adj} ${noun}`;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -75,15 +94,49 @@ export interface ConnectionStatus {
   networkId: string;
 }
 
+function log(...args: any[]) {
+  console.log('[Wallet]', ...args);
+}
+
+function logError(...args: any[]) {
+  console.error('[Wallet]', ...args);
+}
+
 export class WalletManager {
   private facade: WalletFacade | null = null;
   private shieldedSecretKeys: ledger.ZswapSecretKeys | null = null;
   private dustSecretKey: ledger.DustSecretKey | null = null;
   private keystore: ReturnType<typeof createKeystore> | null = null;
   private seedHex: string = '';
+  private currentAccountIndex: number = 0;
 
   get isInitialized(): boolean {
     return this.facade !== null;
+  }
+
+  get activeAccountIndex(): number {
+    return this.currentAccountIndex;
+  }
+
+  async ensureDefaultAccount(): Promise<void> {
+    const result = await chrome.storage.local.get(STORAGE_KEYS.ACCOUNTS);
+    const accounts: AccountMeta[] = result[STORAGE_KEYS.ACCOUNTS];
+    if (!accounts || accounts.length === 0) {
+      await chrome.storage.local.set({
+        [STORAGE_KEYS.ACCOUNTS]: [{ index: 0, name: randomAccountName() }],
+        [STORAGE_KEYS.ACTIVE_ACCOUNT]: 0,
+      });
+    }
+  }
+
+  static async listStoredAccounts(): Promise<AccountMeta[]> {
+    const result = await chrome.storage.local.get(STORAGE_KEYS.ACCOUNTS);
+    return (result[STORAGE_KEYS.ACCOUNTS] as AccountMeta[]) ?? [];
+  }
+
+  static async getActiveAccountIndex(): Promise<number> {
+    const result = await chrome.storage.local.get(STORAGE_KEYS.ACTIVE_ACCOUNT);
+    return (result[STORAGE_KEYS.ACTIVE_ACCOUNT] as number) ?? 0;
   }
 
   get address(): string {
@@ -120,25 +173,30 @@ export class WalletManager {
     return generateMnemonic(wordlist, bits);
   }
 
-  async initFromSeed(seedHex: string): Promise<void> {
+  async initFromSeed(seedHex: string, accountIndex: number = 0): Promise<void> {
+    log(`initFromSeed: account=${accountIndex}, seed=${seedHex.slice(0, 8)}...`);
     await this.destroy();
     this.seedHex = seedHex;
-    await this.buildWallet();
+    this.currentAccountIndex = accountIndex;
+    await this.buildWallet(accountIndex);
   }
 
-  private async buildWallet(): Promise<void> {
+  private async buildWallet(accountIndex: number = 0): Promise<void> {
+    log(`buildWallet: deriving keys for account ${accountIndex}`);
     const seedBytes = hexToBytes(this.seedHex);
     const hdResult = HDWallet.fromSeed(seedBytes);
     if (hdResult.type !== 'seedOk') {
+      logError('buildWallet: HDWallet.fromSeed failed');
       throw new Error('Failed to initialize HD wallet from seed');
     }
 
     const derived = hdResult.hdWallet
-      .selectAccount(0)
+      .selectAccount(accountIndex)
       .selectRoles([Roles.Zswap, Roles.NightExternal, Roles.Dust])
       .deriveKeysAt(0);
 
     if (derived.type !== 'keysDerived') {
+      logError('buildWallet: deriveKeysAt failed');
       throw new Error('Failed to derive wallet keys');
     }
 
@@ -148,14 +206,16 @@ export class WalletManager {
     this.dustSecretKey = ledger.DustSecretKey.fromSeed(derived.keys[Roles.Dust]);
     this.keystore = createKeystore(derived.keys[Roles.NightExternal], NETWORK_ID);
 
+    const cfg = resolveConfig();
+    log(`buildWallet: indexer=${cfg.indexer}, node=${cfg.node}, proofServer=${cfg.proofServer}`);
     const configuration = {
-      networkId: NETWORK_ID,
+      networkId: cfg.networkId,
       indexerClientConnection: {
-        indexerHttpUrl: CONFIG.indexer,
-        indexerWsUrl: CONFIG.indexerWS,
+        indexerHttpUrl: cfg.indexer,
+        indexerWsUrl: cfg.indexerWS,
       },
-      provingServerUrl: new URL(CONFIG.proofServer),
-      relayURL: new URL(CONFIG.node.replace(/^http/, 'ws')),
+      provingServerUrl: new URL(cfg.proofServer),
+      relayURL: new URL(cfg.node.replace(/^http/, 'ws')),
       costParameters: {
         additionalFeeOverhead: 10_000n,
         feeBlocksMargin: 5,
@@ -163,6 +223,7 @@ export class WalletManager {
       txHistoryStorage: new InMemoryTransactionHistoryStorage(),
     };
 
+    log('buildWallet: initializing WalletFacade...');
     this.facade = await WalletFacade.init({
       configuration,
       shielded: (cfg) => ShieldedWallet(cfg).startWithSecretKeys(this.shieldedSecretKeys!),
@@ -175,7 +236,9 @@ export class WalletManager {
         ),
     });
 
+    log('buildWallet: starting WalletFacade...');
     await this.facade.start(this.shieldedSecretKeys, this.dustSecretKey);
+    log('buildWallet: WalletFacade started');
   }
 
   async waitForSync(): Promise<WalletState> {
@@ -183,15 +246,22 @@ export class WalletManager {
       throw new Error('Wallet not initialized');
     }
 
+    log('waitForSync: waiting for first synced state...');
     const state = await Rx.firstValueFrom(
       this.facade.state().pipe(
         Rx.throttleTime(5000),
-        Rx.filter((s: any) => s.isSynced),
+        Rx.filter((s: any) => {
+          const synced = s.isSynced;
+          if (!synced) log('waitForSync: not synced yet, waiting...');
+          return synced;
+        }),
       ),
     );
+    log('waitForSync: synced');
 
     const night = state.unshielded.balances[ledger.unshieldedToken().raw] ?? 0n;
     const dust = state.dust.balance(new Date());
+    log(`waitForSync: night=${night}, dust=${dust}`);
 
     return {
       night,
@@ -203,13 +273,14 @@ export class WalletManager {
 
   async getBalance(): Promise<{ night: bigint; dust: bigint }> {
     if (!this.facade) throw new Error('Wallet not initialized');
+    log('getBalance: waiting for synced state...');
     const state = await Rx.firstValueFrom(
       this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
     );
-    return {
-      night: state.unshielded.balances[ledger.unshieldedToken().raw] ?? 0n,
-      dust: state.dust.balance(new Date()),
-    };
+    const night = state.unshielded.balances[ledger.unshieldedToken().raw] ?? 0n;
+    const dust = state.dust.balance(new Date());
+    log(`getBalance: night=${night}, dust=${dust}`);
+    return { night, dust };
   }
 
   private async ensureDustSetup(): Promise<void> {
@@ -217,6 +288,7 @@ export class WalletManager {
       throw new Error('Wallet not initialized');
     }
 
+    log('ensureDustSetup: waiting for synced state...');
     const state = await Rx.firstValueFrom(
       this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
     );
@@ -224,21 +296,28 @@ export class WalletManager {
     const registered = state.unshielded.availableCoins.some(
       (c: any) => c.meta?.registeredForDustGeneration,
     );
-    if (registered) return;
+    if (registered) {
+      log('ensureDustSetup: already registered for DUST');
+      return;
+    }
 
     const unregistered = state.unshielded.availableCoins.filter(
       (c: any) => !c.meta?.registeredForDustGeneration,
     );
+    log(`ensureDustSetup: ${unregistered.length} unregistered UTXOs`);
     if (unregistered.length === 0) {
       throw new Error('No NIGHT UTXOs available for DUST generation');
     }
 
+    log('ensureDustSetup: registering UTXOs for DUST generation...');
     const recipe = await this.facade.registerNightUtxosForDustGeneration(
       unregistered,
       this.keystore.getPublicKey(),
       (p) => this.keystore!.signData(p),
     );
+    log('ensureDustSetup: submitting DUST registration tx...');
     await this.facade.submitTransaction(await this.facade.finalizeRecipe(recipe));
+    log('ensureDustSetup: DUST registration tx submitted');
   }
 
   async generateDust(): Promise<bigint> {
@@ -246,36 +325,50 @@ export class WalletManager {
       throw new Error('Wallet not initialized');
     }
 
+    log('generateDust: starting...');
     await this.ensureDustSetup();
 
+    log('generateDust: waiting for DUST balance > 0...');
     const state = await Rx.firstValueFrom(
       this.facade.state().pipe(
         Rx.throttleTime(5000),
         Rx.filter((s: any) => s.isSynced),
-        Rx.filter((s: any) => s.dust.balance(new Date()) > 0n),
+        Rx.filter((s: any) => {
+          const hasDust = s.dust.balance(new Date()) > 0n;
+          if (!hasDust) log('generateDust: no DUST yet, waiting...');
+          return hasDust;
+        }),
       ),
     );
 
-    return state.dust.balance(new Date());
+    const balance = state.dust.balance(new Date());
+    log(`generateDust: done, balance=${balance}`);
+    return balance;
   }
 
   async sendNight(toAddress: string, amount: bigint): Promise<string> {
+    log(`sendNight: to=${toAddress.slice(0, 20)}..., amount=${amount}`);
     if (!this.facade || !this.keystore || !this.shieldedSecretKeys || !this.dustSecretKey) {
       throw new Error('Wallet not initialized');
     }
 
+    log('sendNight: waiting for sync...');
     const state = await Rx.firstValueFrom(
       this.facade.state().pipe(Rx.filter((s: any) => s.isSynced)),
     );
+    log(`sendNight: synced, dust=${state.dust.balance(new Date())}`);
 
     if (state.dust.balance(new Date()) === 0n) {
+      log('sendNight: no DUST, generating...');
       await this.generateDust();
+      log('sendNight: DUST generated');
     }
 
     const parsed = MidnightBech32m.parse(toAddress);
     const receiverAddress = UnshieldedAddress.codec.decode(NETWORK_ID, parsed);
     const ttl = new Date(Date.now() + 30 * 60 * 1000);
 
+    log('sendNight: creating transferTransaction...');
     const recipe = await this.facade.transferTransaction(
       [
         {
@@ -295,13 +388,31 @@ export class WalletManager {
       },
       { ttl, payFees: true },
     );
+    log('sendNight: transferTransaction created');
 
+    log('sendNight: signing recipe...');
     const signedRecipe = await this.facade.signRecipe(recipe, (p) =>
       this.keystore!.signData(p),
     );
+    log('sendNight: recipe signed');
 
-    const finalizedTx = await this.facade.finalizeRecipe(signedRecipe);
-    return await this.facade.submitTransaction(finalizedTx);
+    log('sendNight: finalizing (this calls the proof server)...');
+    const finalizedTx = await Promise.race([
+      this.facade.finalizeRecipe(signedRecipe),
+      new Promise<any>((_, reject) =>
+        setTimeout(() => reject(new Error('Proof generation timed out after 60s. Check Settings > Network Configuration > Check Connectivity to verify your proof server (localhost:6300).')), 60_000),
+      ),
+    ]);
+    log('sendNight: finalized');
+    log('sendNight: submitting... (node at ' + resolveConfig().node + ')');
+    const txHash = await Promise.race([
+      this.facade.submitTransaction(finalizedTx),
+      new Promise<string>((_, reject) =>
+        setTimeout(() => reject(new Error('Transaction submission timed out after 60s. The node at ' + resolveConfig().node + ' (ws://) is not responding.')), 60_000),
+      ),
+    ]);
+    log(`sendNight: done, txHash=${txHash}`);
+    return txHash;
   }
 
   async balanceTransaction(tx: string | Uint8Array): Promise<string> {
@@ -724,5 +835,62 @@ export class WalletManager {
     this.dustSecretKey = null;
     this.keystore = null;
     this.seedHex = '';
+    this.currentAccountIndex = 0;
+  }
+
+  // --- Account management ---
+
+  async getAccounts(): Promise<AccountMeta[]> {
+    return WalletManager.listStoredAccounts();
+  }
+
+  async switchAccount(index: number): Promise<void> {
+    const accounts = await this.getAccounts();
+    const account = accounts.find((a) => a.index === index);
+    if (!account) throw new Error(`Account ${index} not found`);
+    if (index === this.currentAccountIndex && this.isInitialized) return;
+
+    const seedHex = this.seedHex;
+    if (!seedHex) throw new Error('No seed loaded');
+
+    await this.destroy();
+    this.seedHex = seedHex;
+    this.currentAccountIndex = index;
+    await this.buildWallet(index);
+
+    await chrome.storage.local.set({ [STORAGE_KEYS.ACTIVE_ACCOUNT]: index });
+  }
+
+  async createAccount(name?: string): Promise<AccountMeta> {
+    const accounts = await this.getAccounts();
+    const nextIndex =
+      accounts.length > 0 ? Math.max(...accounts.map((a) => a.index)) + 1 : 0;
+    const newAccount: AccountMeta = {
+      index: nextIndex,
+      name: name ?? randomAccountName(),
+    };
+    accounts.push(newAccount);
+    await chrome.storage.local.set({ [STORAGE_KEYS.ACCOUNTS]: accounts });
+    return newAccount;
+  }
+
+  async renameAccount(index: number, name: string): Promise<void> {
+    const accounts = await this.getAccounts();
+    const account = accounts.find((a) => a.index === index);
+    if (!account) throw new Error(`Account ${index} not found`);
+    account.name = name;
+    await chrome.storage.local.set({ [STORAGE_KEYS.ACCOUNTS]: accounts });
+  }
+
+  async removeAccount(index: number): Promise<void> {
+    const accounts = await this.getAccounts();
+    if (accounts.length <= 1) throw new Error('Cannot remove the last account');
+    const filtered = accounts.filter((a) => a.index !== index);
+    await chrome.storage.local.set({ [STORAGE_KEYS.ACCOUNTS]: filtered });
+
+    if (this.currentAccountIndex === index) {
+      const next = filtered[0].index;
+      await this.switchAccount(next);
+    }
   }
 }

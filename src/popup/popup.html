@@ -13,6 +13,9 @@
       <div class="status-left">
         <span id="status-dot" class="status-dot disconnected"></span>
         <span id="network-badge" class="network-badge">undeployed</span>
+        <div id="account-selector" class="account-selector hidden">
+          <select id="account-dropdown" class="account-dropdown"></select>
+        </div>
       </div>
       <button id="refresh-btn" class="balance-refresh" title="Refresh">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
@@ -98,6 +101,7 @@
           <button id="seed-import-btn" class="btn-primary">Import from seed</button>
           <p id="seed-import-error" class="error-text hidden"></p>
           <hr>
+          <button id="generate-btn" class="btn-primary" style="margin-bottom:6px">Generate new wallet</button>
           <button id="import-dev-btn" class="btn-secondary">Use dev seed (pre-funded)</button>
         </div>
       </div>
@@ -134,6 +138,13 @@
       <!-- History Tab -->
       <section id="view-history" class="tab-view hidden">
         <h2>Transaction History</h2>
+        <div id="sync-progress" class="sync-progress hidden">
+          <div class="sync-progress-label">Syncing blocks…</div>
+          <div class="sync-progress-bar">
+            <div id="sync-progress-fill" class="sync-progress-fill"></div>
+          </div>
+          <div id="sync-progress-text" class="sync-progress-text"></div>
+        </div>
         <div id="history-list">
           <p class="help-text" id="history-empty">No transactions yet.</p>
         </div>
@@ -150,6 +161,95 @@
           <button id="export-btn" class="btn-secondary">Reveal mnemonic</button>
           <p id="export-display" class="mnemonic-display hidden"></p>
           <p id="export-error" class="error-text hidden"></p>
+        </div>
+
+        <div class="settings-section">
+          <h3>Network</h3>
+          <p class="help-text">Select a network preset. Changes take effect after re-importing your wallet.</p>
+          <div class="input-group">
+            <label for="net-preset">Network</label>
+            <select id="net-preset" class="network-select">
+              <option value="undeployed">Undeployed (local devnet)</option>
+              <option value="preview">Preview (testnet)</option>
+              <option value="preprod">Preprod (testnet)</option>
+              <option value="mainnet">Mainnet (production)</option>
+            </select>
+          </div>
+          <p id="net-config-status" class="status-text"></p>
+          <button id="net-config-save-btn" class="btn-primary" style="width:100%;margin-top:4px">Apply network</button>
+        </div>
+
+        <hr>
+
+        <div class="settings-section">
+          <h3>Accounts</h3>
+          <p class="help-text">Manage your wallet accounts.</p>
+          <div id="accounts-list" class="accounts-list"></div>
+          <p id="accounts-empty" class="help-text hidden">No accounts found.</p>
+          <p id="accounts-error" class="error-text hidden"></p>
+          <button id="account-add-btn" class="btn-secondary" style="margin-top:8px">+ Add Account</button>
+        </div>
+
+        <!-- Account Creation Modal -->
+        <div id="account-modal" class="modal-overlay hidden">
+          <div class="modal-card">
+            <div class="modal-header">
+              <h3>Add Account</h3>
+              <button id="account-modal-close" class="modal-close">&times;</button>
+            </div>
+            <div class="modal-body">
+              <!-- Derive from current seed -->
+              <div class="modal-option" data-action="derive">
+                <div class="modal-option-icon">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+                </div>
+                <div class="modal-option-content">
+                  <span class="modal-option-title">Derive from current seed</span>
+                  <span class="modal-option-desc">Create a new HD account from your existing wallet seed</span>
+                </div>
+              </div>
+              <!-- Generate new mnemonic -->
+              <div class="modal-option" data-action="generate">
+                <div class="modal-option-icon">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                </div>
+                <div class="modal-option-content">
+                  <span class="modal-option-title">Generate new mnemonic</span>
+                  <span class="modal-option-desc">Create a fresh wallet with a new seed phrase</span>
+                </div>
+              </div>
+              <!-- Use dev seed -->
+              <div class="modal-option" data-action="dev">
+                <div class="modal-option-icon">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                </div>
+                <div class="modal-option-content">
+                  <span class="modal-option-title">Use dev seed (genesis)</span>
+                  <span class="modal-option-desc">Pre-funded development account for testing</span>
+                </div>
+              </div>
+              <!-- Import seed -->
+              <div class="modal-option" data-action="import">
+                <div class="modal-option-icon">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                </div>
+                <div class="modal-option-content">
+                  <span class="modal-option-title">Import existing seed</span>
+                  <span class="modal-option-desc">Restore from a BIP-39 mnemonic or hex seed</span>
+                </div>
+              </div>
+            </div>
+            <!-- Sub-forms -->
+            <div id="account-derive-form" class="modal-subform hidden">
+              <input id="modal-account-name" type="text" placeholder="Account name">
+              <button id="modal-derive-btn" class="btn-primary" style="width:100%">Create account</button>
+            </div>
+            <div id="account-import-form" class="modal-subform hidden">
+              <textarea id="modal-import-input" rows="3" placeholder="Paste BIP-39 mnemonic or 64-char hex seed..."></textarea>
+              <button id="modal-import-btn" class="btn-primary" style="width:100%">Import & replace</button>
+            </div>
+            <p id="account-modal-error" class="error-text hidden" style="margin:8px 0 0"></p>
+          </div>
         </div>
 
         <hr>
@@ -170,18 +270,6 @@
           <button id="dust-btn" class="btn-secondary">Generate DUST</button>
           <p id="dust-status" class="status-text"></p>
           <p id="dust-result" class="result-text hidden"></p>
-        </div>
-
-        <hr>
-
-        <div class="settings-section">
-          <h3>Import New Seed</h3>
-          <p class="help-text">Replace the current wallet with a new seed.</p>
-          <div class="input-group">
-            <textarea id="reimport-input" rows="3" placeholder="Paste mnemonic or hex seed here..."></textarea>
-          </div>
-          <button id="reimport-btn" class="btn-warning">Import & replace</button>
-          <p id="reimport-error" class="error-text hidden"></p>
         </div>
 
         <hr>

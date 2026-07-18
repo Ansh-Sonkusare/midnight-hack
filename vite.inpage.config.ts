@@ -14,7 +14,7 @@ export default defineConfig({
         inlineDynamicImports: true,
       },
     },
-    outDir: 'dist',
+    outDir: process.env.FIREFOX ? 'dist-firefox' : 'dist',
     emptyOutDir: false,
     target: 'es2022',
     minify: false,

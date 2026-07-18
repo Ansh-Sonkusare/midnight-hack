@@ -29,6 +29,8 @@ const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => document.querySelectorAll(sel);
 
 let hasWallet = false;
+let historyPollTimer = null;
+let historyPrevTxCount = 0;
 
 function sendMessage(msg) {
   return new Promise((resolve) => {
@@ -97,11 +99,42 @@ async function refreshAll() {
   await setLoading(false);
 }
 
+async function refreshSyncProgress() {
+  const el = $('#sync-progress');
+  const fill = $('#sync-progress-fill');
+  const text = $('#sync-progress-text');
+
+  const res = await sendMessage({ type: 'GET_SYNC_PROGRESS' });
+  if (res.type !== 'SYNC_PROGRESS' || !res.progress) {
+    el.classList.add('hidden');
+    return;
+  }
+
+  const p = res.progress;
+  if (p.complete || p.totalBlocks === 0) {
+    el.classList.add('hidden');
+    return;
+  }
+
+  el.classList.remove('hidden');
+  const scanned = p.totalBlocks - p.scannedUpTo;
+  const pct = Math.min(100, Math.round((scanned / p.totalBlocks) * 100));
+  fill.style.width = pct + '%';
+  text.textContent = `${scanned.toLocaleString()} / ${p.totalBlocks.toLocaleString()} blocks (${p.txCount} txs found)`;
+}
+
 async function refreshHistory() {
+  if (historyPollTimer) {
+    clearInterval(historyPollTimer);
+    historyPollTimer = null;
+  }
+
   const list = $('#history-list');
   const err = $('#history-error');
   err.classList.add('hidden');
   list.innerHTML = '<p class="help-text">Loading…</p>';
+
+  await refreshSyncProgress();
 
   const res = await sendMessage({ type: 'GET_HISTORY', limit: 50 });
   if (res.type === 'HISTORY') {
@@ -126,6 +159,36 @@ async function refreshHistory() {
     list.innerHTML = '';
     err.textContent = res.message;
     err.classList.remove('hidden');
+  }
+
+  if (!historyPollTimer) {
+    historyPollTimer = setInterval(async () => {
+      const stillOnHistory = !$('#view-history').classList.contains('hidden');
+      if (!stillOnHistory) {
+        clearInterval(historyPollTimer);
+        historyPollTimer = null;
+        return;
+      }
+      if (historyPrevTxCount === 0) {
+        const init = await sendMessage({ type: 'GET_SYNC_PROGRESS' });
+        if (init.type === 'SYNC_PROGRESS' && init.progress) {
+          historyPrevTxCount = init.progress.txCount;
+        }
+      }
+      const syncRes = await sendMessage({ type: 'GET_SYNC_PROGRESS' });
+      if (syncRes.type === 'SYNC_PROGRESS' && syncRes.progress) {
+        await refreshSyncProgress();
+        if (syncRes.progress.txCount !== historyPrevTxCount) {
+          historyPrevTxCount = syncRes.progress.txCount;
+          await refreshHistory();
+          return;
+        }
+        if (syncRes.progress.complete) {
+          clearInterval(historyPollTimer);
+          historyPollTimer = null;
+        }
+      }
+    }, 3000);
   }
 }
 
@@ -429,7 +492,7 @@ async function checkWallet() {
   await checkPendingRequests();
   if (pendingRequests.length === 0) {
     switchTab('send');
-    await refreshAll();
+    await Promise.all([refreshAll(), loadAccounts()]);
   }
 }
 
@@ -519,6 +582,27 @@ $('#import-dev-btn').addEventListener('click', async () => {
   }
 });
 
+// --- Generate new wallet ---
+$('#generate-btn').addEventListener('click', async () => {
+  const btn = $('#generate-btn');
+  const err = $('#import-error');
+  err.classList.add('hidden');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Generating...';
+
+  const res = await sendMessage({ type: 'GENERATE_WALLET' });
+
+  btn.disabled = false;
+  btn.textContent = 'Generate new wallet';
+
+  if (res.type === 'WALLET_GENERATED') {
+    await checkWallet();
+  } else if (res.type === 'ERROR') {
+    err.textContent = res.message;
+    err.classList.remove('hidden');
+  }
+});
+
 // --- Import from hex seed ---
 $('#seed-import-btn').addEventListener('click', async () => {
   const input = $('#seed-input').value.trim();
@@ -580,20 +664,31 @@ $('#send-btn').addEventListener('click', async () => {
   const btn = $('#send-btn');
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Sending...';
-  status.textContent = '';
+  status.textContent = 'Syncing & preparing transaction...';
+
+  console.log('[Popup] SEND_NIGHT: sending', amount.toString(), 'to', address.slice(0, 20) + '...');
+
+  const timeout = setTimeout(() => {
+    status.textContent = 'Still waiting... check service worker logs (chrome://extensions)';
+    status.style.color = '#999';
+  }, 15000);
 
   const res = await sendMessage({ type: 'SEND_NIGHT', to: address, amount: amount.toString() });
+  clearTimeout(timeout);
 
   btn.disabled = false;
   btn.textContent = 'Send';
   status.textContent = '';
+  status.style.color = '';
 
   if (res.type === 'TX_RESULT') {
+    console.log('[Popup] SEND_NIGHT: success', res.txHash);
     result.textContent = `Tx sent: ${res.txHash}`;
     result.className = 'result-text success-text';
     result.classList.remove('hidden');
     setTimeout(() => refreshAll(), 2000);
   } else if (res.type === 'ERROR') {
+    console.error('[Popup] SEND_NIGHT failed:', res.message);
     status.textContent = res.message;
   }
 });
@@ -632,38 +727,7 @@ $('#export-btn').addEventListener('click', async () => {
   }
 });
 
-// --- Settings: Re-import ---
-$('#reimport-btn').addEventListener('click', async () => {
-  const input = $('#reimport-input').value.trim();
-  const err = $('#reimport-error');
-  err.classList.add('hidden');
 
-  if (!input) {
-    err.textContent = 'Please enter a mnemonic or hex seed.';
-    err.classList.remove('hidden');
-    return;
-  }
-
-  if (!confirm('This will replace your current wallet. Make sure you have backed up your seed.')) {
-    return;
-  }
-
-  const btn = $('#reimport-btn');
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner"></span> Importing...';
-
-  const res = await sendMessage({ type: 'IMPORT_SEED', seed: input });
-
-  btn.disabled = false;
-  btn.textContent = 'Import & replace';
-
-  if (res.type === 'SEED_IMPORTED') {
-    await checkWallet();
-  } else if (res.type === 'ERROR') {
-    err.textContent = res.message;
-    err.classList.remove('hidden');
-  }
-});
 
 // --- Settings: Reset ---
 $('#reset-btn').addEventListener('click', async () => {
@@ -709,6 +773,330 @@ $('#dust-btn').addEventListener('click', async () => {
     status.textContent = res.message;
   }
 });
+
+// --- Network Configuration ---
+
+const NETWORK_PRESETS = {
+  undeployed: {
+    indexer: 'http://localhost:8088/api/v3/graphql',
+    indexerWS: 'ws://localhost:8088/api/v3/graphql/ws',
+    node: 'http://localhost:9944',
+    proofServer: 'http://127.0.0.1:6300',
+    networkId: 'undeployed',
+  },
+  preview: {
+    indexer: 'https://indexer.preview.midnight.network/api/v4/graphql',
+    indexerWS: 'wss://indexer.preview.midnight.network/api/v4/graphql/ws',
+    node: 'wss://rpc.preview.midnight.network',
+    proofServer: 'https://api-preview.1am.xyz',
+    networkId: 'preview',
+  },
+  preprod: {
+    indexer: 'https://indexer.preprod.midnight.network/api/v4/graphql',
+    indexerWS: 'wss://indexer.preprod.midnight.network/api/v4/graphql/ws',
+    node: 'https://rpc.preprod.midnight.network',
+    proofServer: 'https://api-preprod.1am.xyz',
+    networkId: 'preprod',
+  },
+  mainnet: {
+    indexer: 'https://indexer.mainnet.midnight.network/api/v4/graphql',
+    indexerWS: 'wss://indexer.mainnet.midnight.network/api/v4/graphql/ws',
+    node: 'https://rpc.mainnet.midnight.network',
+    proofServer: 'https://api.1am.xyz',
+    networkId: 'mainnet',
+  },
+};
+
+async function loadNetworkConfig() {
+  const res = await sendMessage({ type: 'GET_NETWORK_CONFIG' });
+  if (res.type === 'NETWORK_CONFIG') {
+    const preset = res.config.networkId;
+    if (NETWORK_PRESETS[preset]) {
+      $('#net-preset').value = preset;
+    }
+    $('#net-config-status').textContent = '';
+  }
+}
+
+$('#net-config-save-btn').addEventListener('click', async () => {
+  const presetId = $('#net-preset').value;
+  const config = NETWORK_PRESETS[presetId];
+  if (!config) return;
+
+  const btn = $('#net-config-save-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Applying...';
+
+  const res = await sendMessage({ type: 'UPDATE_CONFIG', config });
+  btn.disabled = false;
+  btn.textContent = 'Apply network';
+
+  if (res.type === 'CONFIG_UPDATED') {
+    $('#net-config-status').textContent = `Switched to ${presetId}. Wallet re-imported.`;
+    $('#net-config-status').style.color = '';
+  } else {
+    $('#net-config-status').textContent = res.message || 'Failed to apply config.';
+  }
+});
+
+// --- Account Management ---
+
+async function loadAccounts() {
+  const res = await sendMessage({ type: 'LIST_ACCOUNTS' });
+  if (res.type === 'ACCOUNTS_LIST') {
+    renderAccountSelector(res.accounts, res.activeIndex);
+    renderAccountsList(res.accounts, res.activeIndex);
+  }
+}
+
+function renderAccountSelector(accounts, activeIndex) {
+  const sel = $('#account-selector');
+  const dd = $('#account-dropdown');
+
+  if (accounts.length <= 1) {
+    sel.classList.add('hidden');
+    return;
+  }
+
+  sel.classList.remove('hidden');
+  dd.innerHTML = accounts
+    .map(
+      (a) =>
+        `<option value="${a.index}" ${a.index === activeIndex ? 'selected' : ''}>${escapeHtml(a.name)}</option>`,
+    )
+    .join('');
+}
+
+function renderAccountsList(accounts, activeIndex) {
+  const list = $('#accounts-list');
+  const empty = $('#accounts-empty');
+  const err = $('#accounts-error');
+  err.classList.add('hidden');
+
+  if (accounts.length === 0) {
+    list.innerHTML = '';
+    empty.classList.remove('hidden');
+    return;
+  }
+
+  empty.classList.add('hidden');
+  list.innerHTML = accounts
+    .map(
+      (a) => `
+    <div class="account-item ${a.index === activeIndex ? 'account-item-active' : ''}">
+      <div class="account-item-info">
+        <span class="account-item-name">${escapeHtml(a.name)}</span>
+        <span class="account-item-index">#${a.index} ${a.index === activeIndex ? '(active)' : ''}</span>
+      </div>
+      <div class="account-item-actions">
+        ${a.index === activeIndex ? '' : `<button class="account-switch-btn btn-sm btn-secondary" data-index="${a.index}">Switch</button>`}
+        ${accounts.length > 1 ? `<button class="account-rename-btn btn-sm btn-secondary" data-index="${a.index}" data-name="${escapeHtml(a.name)}">Rename</button>` : ''}
+        ${accounts.length > 1 && a.index !== activeIndex ? `<button class="account-remove-btn btn-sm btn-danger" data-index="${a.index}" data-name="${escapeHtml(a.name)}">Remove</button>` : ''}
+      </div>
+    </div>`,
+    )
+    .join('');
+
+  list.querySelectorAll('.account-switch-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const index = parseInt(btn.dataset.index);
+      const switchRes = await sendMessage({ type: 'SWITCH_ACCOUNT', index });
+      if (switchRes.type === 'ACCOUNT_SWITCHED') {
+        await refreshAll();
+        await loadAccounts();
+        await refreshHistory();
+      } else if (switchRes.type === 'ERROR') {
+        err.textContent = switchRes.message;
+        err.classList.remove('hidden');
+      }
+    });
+  });
+
+  list.querySelectorAll('.account-rename-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const index = parseInt(btn.dataset.index);
+      const currentName = btn.dataset.name;
+      const newName = prompt('Rename account:', currentName);
+      if (newName && newName.trim() && newName.trim() !== currentName) {
+        sendMessage({ type: 'RENAME_ACCOUNT', index, name: newName.trim() }).then((r) => {
+          if (r.type === 'ACCOUNT_RENAMED') loadAccounts();
+          else if (r.type === 'ERROR') { err.textContent = r.message; err.classList.remove('hidden'); }
+        });
+      }
+    });
+  });
+
+  list.querySelectorAll('.account-remove-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const index = parseInt(btn.dataset.index);
+      const acctName = btn.dataset.name;
+      if (!confirm(`Remove account "${acctName}"?`)) return;
+      const removeRes = await sendMessage({ type: 'REMOVE_ACCOUNT', index });
+      if (removeRes.type === 'ACCOUNT_REMOVED') {
+        await refreshAll();
+        await loadAccounts();
+      } else if (removeRes.type === 'ERROR') {
+        err.textContent = removeRes.message;
+        err.classList.remove('hidden');
+      }
+    });
+  });
+}
+
+// Account dropdown switch
+$('#account-dropdown').addEventListener('change', async (e) => {
+  const index = parseInt(e.target.value);
+  const res = await sendMessage({ type: 'SWITCH_ACCOUNT', index });
+  if (res.type === 'ACCOUNT_SWITCHED') {
+    await refreshAll();
+    await loadAccounts();
+    await refreshHistory();
+  }
+});
+
+// --- Account Creation Modal ---
+
+function resetAccountModal() {
+  $('#account-modal').classList.add('hidden');
+  $('#account-derive-form').classList.add('hidden');
+  $('#account-import-form').classList.add('hidden');
+  $('#account-modal-error').classList.add('hidden');
+  $('#modal-account-name').value = '';
+  $('#modal-import-input').value = '';
+}
+
+$('#account-add-btn').addEventListener('click', () => {
+  resetAccountModal();
+  $('#account-modal').classList.remove('hidden');
+});
+
+$('#account-modal-close').addEventListener('click', resetAccountModal);
+
+$('#account-modal').addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) resetAccountModal();
+});
+
+// Option clicks
+document.querySelectorAll('.modal-option').forEach((opt) => {
+  opt.addEventListener('click', () => {
+    const action = opt.dataset.action;
+    $('#account-modal-error').classList.add('hidden');
+
+    if (action === 'derive') {
+      $('#account-derive-form').classList.remove('hidden');
+      $('#account-import-form').classList.add('hidden');
+      $('#modal-account-name').focus();
+    } else if (action === 'import') {
+      $('#account-import-form').classList.remove('hidden');
+      $('#account-derive-form').classList.add('hidden');
+      $('#modal-import-input').focus();
+    } else if (action === 'generate') {
+      if (!confirm('This will replace your current wallet. Make sure you have backed up your seed.')) return;
+      const btn = opt.querySelector('.modal-option-title');
+      const orig = btn.textContent;
+      btn.textContent = 'Generating...';
+      sendMessage({ type: 'GENERATE_WALLET' }).then((res) => {
+        btn.textContent = orig;
+        resetAccountModal();
+        if (res.type === 'WALLET_GENERATED') {
+          loadAccounts();
+          refreshAll();
+        } else {
+          $('#account-modal-error').textContent = res.message || 'Failed to generate wallet';
+          $('#account-modal-error').classList.remove('hidden');
+        }
+      });
+    } else if (action === 'dev') {
+      if (!confirm('This will replace your current wallet. Make sure you have backed up your seed.')) return;
+      const btn = opt.querySelector('.modal-option-title');
+      const orig = btn.textContent;
+      btn.textContent = 'Loading...';
+      sendMessage({
+        type: 'IMPORT_SEED',
+        seed: '0000000000000000000000000000000000000000000000000000000000000001',
+      }).then((res) => {
+        btn.textContent = orig;
+        resetAccountModal();
+        if (res.type === 'SEED_IMPORTED') {
+          loadAccounts();
+          refreshAll();
+          checkWallet();
+        } else {
+          $('#account-modal-error').textContent = res.message || 'Failed to import dev seed';
+          $('#account-modal-error').classList.remove('hidden');
+        }
+      });
+    }
+  });
+});
+
+// Derive form submit
+$('#modal-derive-btn').addEventListener('click', async () => {
+  const name = $('#modal-account-name').value.trim() || undefined;
+  const err = $('#account-modal-error');
+  err.classList.add('hidden');
+
+  const btn = $('#modal-derive-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Creating...';
+
+  const res = await sendMessage({ type: 'CREATE_ACCOUNT', name });
+
+  btn.disabled = false;
+  btn.textContent = 'Create account';
+
+  if (res.type === 'ACCOUNT_CREATED') {
+    resetAccountModal();
+    await loadAccounts();
+  } else {
+    err.textContent = res.message || 'Failed to create account';
+    err.classList.remove('hidden');
+  }
+});
+
+// Import form submit
+$('#modal-import-btn').addEventListener('click', async () => {
+  const input = $('#modal-import-input').value.trim();
+  const err = $('#account-modal-error');
+  err.classList.add('hidden');
+
+  if (!input) {
+    err.textContent = 'Please enter a mnemonic or hex seed.';
+    err.classList.remove('hidden');
+    return;
+  }
+
+  if (!confirm('This will replace your current wallet. Make sure you have backed up your seed.')) return;
+
+  const btn = $('#modal-import-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Importing...';
+
+  const res = await sendMessage({ type: 'IMPORT_SEED', seed: input });
+
+  btn.disabled = false;
+  btn.textContent = 'Import & replace';
+
+  if (res.type === 'SEED_IMPORTED') {
+    resetAccountModal();
+    await loadAccounts();
+    await refreshAll();
+    await checkWallet();
+  } else {
+    err.textContent = res.message || 'Failed to import seed';
+    err.classList.remove('hidden');
+  }
+});
+
+// Hook into settings tab switch to load network config + accounts
+const origSwitchTab = switchTab;
+switchTab = function (tabId) {
+  origSwitchTab(tabId);
+  if (tabId === 'settings') {
+    loadNetworkConfig();
+    loadAccounts();
+  }
+};
 
 // --- Init ---
 checkWallet();

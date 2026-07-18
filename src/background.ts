@@ -1,9 +1,24 @@
 import { Buffer } from 'buffer';
 globalThis.Buffer = Buffer;
 
+import { parseCoinPublicKeyToHex, parseEncPublicKeyToHex } from '@midnight-ntwrk/midnight-js-utils';
+import { createCheckPayload, createProvingPayload, parseCheckResult } from '@midnight-ntwrk/midnight-js-protocol/ledger';
+import { zkConfigToProvingKeyMaterial } from '@midnight-ntwrk/midnight-js-types';
 import { WalletManager } from './lib/wallet';
-import { fetchUnshieldedHistory } from './lib/indexer';
-import { CONFIG, DEV_SEED, STORAGE_KEYS, NETWORK_ID } from './lib/config';
+import {
+  fetchUnshieldedHistory,
+  startBackgroundSync,
+  stopBackgroundSync,
+  getSyncProgress,
+} from './lib/indexer';
+import {
+  DEV_SEED,
+  STORAGE_KEYS,
+  NETWORK_ID,
+  loadConfigOverrides,
+  saveConfigOverrides,
+  resolveConfig,
+} from './lib/config';
 
 const DAPP_PERMISSIONS_KEY = 'dapp_permissions';
 
@@ -75,6 +90,7 @@ type Message =
   | { type: 'IMPORT_SEED'; seed: string }
   | { type: 'EXPORT_SEED' }
   | { type: 'RESET_WALLET' }
+  | { type: 'GENERATE_WALLET' }
   | { type: 'GET_CONFIGURATION' }
   | { type: 'GET_SHIELDED_ADDRESSES' }
   | { type: 'SIGN_DATA'; data: string }
@@ -93,7 +109,18 @@ type Message =
   | { type: 'APPROVE_DAPP_ORIGIN'; origin: string }
   | { type: 'LIST_PENDING_REQUESTS' }
   | { type: 'APPROVE_PENDING_REQUEST'; id: string }
-  | { type: 'REJECT_PENDING_REQUEST'; id: string };
+  | { type: 'REJECT_PENDING_REQUEST'; id: string }
+  | { type: 'GET_NETWORK_CONFIG' }
+  | { type: 'UPDATE_CONFIG'; config: { indexer: string; indexerWS: string; node: string; proofServer: string; networkId: string } }
+  | { type: 'GET_SYNC_PROGRESS' }
+  | { type: 'LIST_ACCOUNTS' }
+  | { type: 'GET_ACTIVE_ACCOUNT' }
+  | { type: 'SWITCH_ACCOUNT'; index: number }
+  | { type: 'CREATE_ACCOUNT'; name?: string }
+  | { type: 'RENAME_ACCOUNT'; index: number; name: string }
+  | { type: 'REMOVE_ACCOUNT'; index: number }
+  | { type: 'PROVING_CHECK'; serializedPreimage: number[]; keyLocation: string; zkConfig: { proverKey: number[]; verifierKey: number[]; zkir: number[] } | null }
+  | { type: 'PROVING_PROVE'; serializedPreimage: number[]; keyLocation: string; overwriteBindingInput?: string; zkConfig: { proverKey: number[]; verifierKey: number[]; zkir: number[] } | null };
 
 type Response =
   | { type: 'STATUS'; connected: boolean; synced: boolean; networkId: string }
@@ -105,6 +132,7 @@ type Response =
   | { type: 'SEED_EXPORTED'; mnemonic: string }
   | { type: 'SEED_IMPORTED' }
   | { type: 'WALLET_RESET' }
+  | { type: 'WALLET_GENERATED' }
   | { type: 'ERROR'; message: string }
   | { type: 'CONFIGURATION'; networkId: string; indexerUri: string; indexerWsUri: string; proverServerUri: string; substrateNodeUri: string }
   | { type: 'SHIELDED_ADDRESSES'; coinPublicKey: string; encryptionPublicKey: string }
@@ -118,23 +146,51 @@ type Response =
   | { type: 'DAPP_DISCONNECTED' }
   | { type: 'DAPP_PERMISSIONS'; origins: string[] }
   | { type: 'DAPP_ACCESS_DENIED'; origin: string }
-  | { type: 'PENDING_REQUESTS'; requests: Array<{ id: string; type: string; origin: string; data: Record<string, unknown>; timestamp: number }> };
+  | { type: 'PENDING_REQUESTS'; requests: Array<{ id: string; type: string; origin: string; data: Record<string, unknown>; timestamp: number }> }
+  | { type: 'NETWORK_CONFIG'; config: { indexer: string; indexerWS: string; node: string; proofServer: string; networkId: string } }
+  | { type: 'CONFIG_UPDATED' }
+  | { type: 'ACCOUNTS_LIST'; accounts: import('./lib/config').AccountMeta[]; activeIndex: number }
+  | { type: 'SYNC_PROGRESS'; progress: import('./lib/indexer').SyncProgress | null }
+  | { type: 'ACCOUNT_CREATED'; account: import('./lib/config').AccountMeta }
+  | { type: 'ACCOUNT_SWITCHED'; index: number }
+  | { type: 'ACCOUNT_RENAMED' }
+  | { type: 'ACCOUNT_REMOVED' }
+  | { type: 'PROVING_CHECK_RESULT'; result: (string | undefined)[] }
+  | { type: 'PROVING_PROVE_RESULT'; result: number[] };
 
 const wallet = new WalletManager();
 
+self.addEventListener('error', (e) => {
+  const msg = e.message ?? e.error?.toString?.() ?? '';
+  if (msg.includes('Wallet.Sync') || msg.includes('CloseEvent')) {
+    e.preventDefault();
+  }
+});
+self.addEventListener('unhandledrejection', (e) => {
+  const msg = e.reason?.toString?.() ?? '';
+  if (msg.includes('Wallet.Sync') || msg.includes('CloseEvent')) {
+    e.preventDefault();
+  }
+});
+
 async function initWalletFromStorage(): Promise<boolean> {
+  await loadConfigOverrides();
   // Clear any corrupted tx history from old BigInt storage bug
   await chrome.storage.local.remove(STORAGE_KEYS.TX_HISTORY);
 
-  const result = await chrome.storage.local.get(STORAGE_KEYS.SEED);
+  await wallet.ensureDefaultAccount();
+
+  const result = await chrome.storage.local.get([STORAGE_KEYS.SEED, STORAGE_KEYS.ACTIVE_ACCOUNT]);
   const seed: string | undefined = result[STORAGE_KEYS.SEED];
+  const activeIndex: number = (result[STORAGE_KEYS.ACTIVE_ACCOUNT] as number) ?? 0;
 
   if (!seed) {
     return false;
   }
 
   try {
-    await wallet.initFromSeed(seed);
+    await wallet.initFromSeed(seed, activeIndex);
+    await startBackgroundSync(wallet.address);
     return true;
   } catch (e) {
     console.error('Failed to init wallet from storage:', e);
@@ -224,50 +280,85 @@ async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSende
       return { type: 'ADDRESS', unshielded: wallet.address };
     }
 
-    case 'GET_HISTORY': {
+    case 'GET_SYNC_PROGRESS': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
       try {
-        const txs = await fetchUnshieldedHistory(wallet.address, msg.limit);
-        if (txs.length > 0) return { type: 'HISTORY', txs };
-      } catch {}
+        const progress = await getSyncProgress(wallet.address);
+        return { type: 'SYNC_PROGRESS', progress };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Failed to get sync progress' };
+      }
+    }
+
+    case 'GET_HISTORY': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      const mergedTxs: TxRecord[] = [];
+      const seen = new Set<string>();
+      const normHash = (h: string) => h.replace(/^0x/, '').toLowerCase();
+      const normAddr = (a: string) => a.toLowerCase().replace(/^0x/, '');
+      const selfAddr = normAddr(wallet.address);
+
       try {
-        const entries = await wallet.getTxHistory(0, msg.limit ?? 50);
-        const txs = entries.map((e) => {
+        const unshielded = await fetchUnshieldedHistory(wallet.address, msg.limit);
+        for (const tx of unshielded) {
+          const h = normHash(tx.hash);
+          if (!seen.has(h)) {
+            seen.add(h);
+            mergedTxs.push(tx);
+          }
+        }
+      } catch {}
+
+      try {
+        const entries = await Promise.race([
+          wallet.getTxHistory(0, msg.limit ?? 50),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error('getTxHistory timed out')), 8000)),
+        ]);
+        for (const e of entries) {
+          const h = normHash(e.hash);
+          if (seen.has(h)) continue;
+          seen.add(h);
+
+          const selfCreated = e.createdUtxos.filter((u) => normAddr(u.owner) === selfAddr);
+          const selfSpent = e.spentUtxos.filter((u) => normAddr(u.owner) === selfAddr);
+          const selfNet = selfSpent.reduce((s, u) => s + u.value, 0n) - selfCreated.reduce((s, u) => s + u.value, 0n);
+          if (selfNet === 0n && selfSpent.length > 0 && selfCreated.length > 0) continue;
+
           const utxo = e.spentUtxos[0] ?? e.createdUtxos[0];
-          return {
+          mergedTxs.push({
             hash: e.hash,
             type: (e.spentUtxos.length > 0 ? 'sent' : 'received') as 'sent' | 'received',
             amount: utxo?.value?.toString() ?? e.fees?.toString() ?? '0',
             counterparty: utxo?.owner ?? '',
             timestamp: e.timestamp.getTime(),
-          };
-        });
-        return { type: 'HISTORY', txs };
+          });
+        }
       } catch (e: any) {
-        return { type: 'ERROR', message: e.message ?? 'Failed to fetch history' };
+        if (mergedTxs.length === 0) {
+          return { type: 'ERROR', message: e.message ?? 'Failed to fetch history' };
+        }
       }
+
+      mergedTxs.sort((a, b) => b.timestamp - a.timestamp);
+      return { type: 'HISTORY', txs: mergedTxs.slice(0, msg.limit ?? 50) };
     }
 
     case 'SEND_NIGHT': {
       if (!wallet.isInitialized) {
+        console.error('[BG] SEND_NIGHT: wallet not initialized');
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
       try {
+        console.log('[BG] SEND_NIGHT: starting send...');
         const txHash = await wallet.sendNight(msg.to, BigInt(msg.amount));
-        const stored = await chrome.storage.local.get(STORAGE_KEYS.TX_HISTORY);
-        const history: any[] = stored[STORAGE_KEYS.TX_HISTORY] ?? [];
-        history.unshift({
-          hash: txHash,
-          type: 'sent',
-          amount: msg.amount,
-          counterparty: msg.to,
-          timestamp: Date.now(),
-        });
-        await chrome.storage.local.set({ [STORAGE_KEYS.TX_HISTORY]: history.slice(0, 100) });
+        console.log('[BG] SEND_NIGHT: success, txHash=' + txHash);
         return { type: 'TX_RESULT', txHash };
       } catch (e: any) {
+        console.error('[BG] SEND_NIGHT failed:', e);
         return { type: 'ERROR', message: e.message ?? 'Transaction failed' };
       }
     }
@@ -327,31 +418,101 @@ async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSende
       return { type: 'SEED_EXPORTED', mnemonic };
     }
 
+    case 'GENERATE_WALLET': {
+      try {
+        const mnemonic = WalletManager.generateMnemonic(128);
+        const seedHex = WalletManager.seedFromMnemonic(mnemonic);
+
+        await wallet.destroy();
+        stopBackgroundSync();
+        await chrome.storage.local.remove([
+          STORAGE_KEYS.SEED,
+          STORAGE_KEYS.MNEMONIC,
+          STORAGE_KEYS.TX_HISTORY,
+          STORAGE_KEYS.ACCOUNTS,
+          STORAGE_KEYS.ACTIVE_ACCOUNT,
+          STORAGE_KEYS.SYNC_STATE,
+          DAPP_PERMISSIONS_KEY,
+          'sync_cache_version',
+        ]);
+
+        await wallet.ensureDefaultAccount();
+        await wallet.initFromSeed(seedHex);
+        await wallet.waitForSync();
+
+        await chrome.storage.local.set({
+          [STORAGE_KEYS.SEED]: seedHex,
+          [STORAGE_KEYS.MNEMONIC]: mnemonic,
+        });
+
+        await startBackgroundSync(wallet.address);
+        return { type: 'WALLET_GENERATED', mnemonic };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Failed to generate wallet' };
+      }
+    }
+
     case 'RESET_WALLET': {
       await wallet.destroy();
-      await chrome.storage.local.remove([STORAGE_KEYS.SEED, STORAGE_KEYS.MNEMONIC, STORAGE_KEYS.TX_HISTORY]);
+      stopBackgroundSync();
+      await chrome.storage.local.remove([
+        STORAGE_KEYS.SEED,
+        STORAGE_KEYS.MNEMONIC,
+        STORAGE_KEYS.TX_HISTORY,
+        STORAGE_KEYS.ACCOUNTS,
+        STORAGE_KEYS.ACTIVE_ACCOUNT,
+        STORAGE_KEYS.SYNC_STATE,
+        DAPP_PERMISSIONS_KEY,
+        'sync_cache_version',
+      ]);
       return { type: 'WALLET_RESET' };
     }
 
     case 'GET_CONFIGURATION': {
+      const cfg = resolveConfig();
       return {
         type: 'CONFIGURATION',
-        networkId: NETWORK_ID,
-        indexerUri: CONFIG.indexer,
-        indexerWsUri: CONFIG.indexerWS,
-        proverServerUri: CONFIG.proofServer,
-        substrateNodeUri: CONFIG.node,
+        networkId: cfg.networkId,
+        indexerUri: cfg.indexer,
+        indexerWsUri: cfg.indexerWS,
+        proverServerUri: cfg.proofServer,
+        substrateNodeUri: cfg.node,
       };
+    }
+
+    case 'GET_NETWORK_CONFIG': {
+      const netCfg = resolveConfig();
+      return {
+        type: 'NETWORK_CONFIG',
+        config: {
+          indexer: netCfg.indexer,
+          indexerWS: netCfg.indexerWS,
+          node: netCfg.node,
+          proofServer: netCfg.proofServer,
+          networkId: netCfg.networkId,
+        },
+      };
+    }
+
+    case 'UPDATE_CONFIG': {
+      await saveConfigOverrides(msg.config);
+      if (wallet.isInitialized) {
+        await wallet.destroy();
+        await initWalletFromStorage();
+      }
+      return { type: 'CONFIG_UPDATED' };
     }
 
     case 'GET_SHIELDED_ADDRESSES': {
       if (!wallet.isInitialized) {
         return { type: 'ERROR', message: 'Wallet not initialized' };
       }
+      const cfg = resolveConfig();
+      const nid = cfg.networkId;
       return {
         type: 'SHIELDED_ADDRESSES',
-        coinPublicKey: wallet.shieldedCoinPublicKey,
-        encryptionPublicKey: wallet.shieldedEncryptionPublicKey,
+        coinPublicKey: parseCoinPublicKeyToHex(wallet.shieldedCoinPublicKey, nid),
+        encryptionPublicKey: parseEncPublicKeyToHex(wallet.shieldedEncryptionPublicKey, nid),
       };
     }
 
@@ -690,6 +851,136 @@ async function handleMessage(msg: Message, _sender?: chrome.runtime.MessageSende
       removePendingRequest(msg.id);
       pr2.reject(new Error('Request rejected by user'));
       return { type: 'STATUS', connected: true, synced: true, networkId: 'undeployed' };
+    }
+
+    case 'LIST_ACCOUNTS': {
+      const accounts = await WalletManager.listStoredAccounts();
+      const activeIndex = await WalletManager.getActiveAccountIndex();
+      return { type: 'ACCOUNTS_LIST', accounts, activeIndex };
+    }
+
+    case 'GET_ACTIVE_ACCOUNT': {
+      const accs = await WalletManager.listStoredAccounts();
+      const active = await WalletManager.getActiveAccountIndex();
+      const current = accs.find((a) => a.index === active);
+      return { type: 'ACCOUNTS_LIST', accounts: accs, activeIndex: active };
+    }
+
+    case 'SWITCH_ACCOUNT': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        await wallet.switchAccount(msg.index);
+        await startBackgroundSync(wallet.address);
+        return { type: 'ACCOUNT_SWITCHED', index: msg.index };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Failed to switch account' };
+      }
+    }
+
+    case 'CREATE_ACCOUNT': {
+      if (!wallet.isInitialized) {
+        return { type: 'ERROR', message: 'Wallet not initialized' };
+      }
+      try {
+        const account = await wallet.createAccount(msg.name);
+        return { type: 'ACCOUNT_CREATED', account };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Failed to create account' };
+      }
+    }
+
+    case 'RENAME_ACCOUNT': {
+      try {
+        await wallet.renameAccount(msg.index, msg.name);
+        return { type: 'ACCOUNT_RENAMED' };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Failed to rename account' };
+      }
+    }
+
+    case 'REMOVE_ACCOUNT': {
+      try {
+        await wallet.removeAccount(msg.index);
+        return { type: 'ACCOUNT_REMOVED' };
+      } catch (e: any) {
+        return { type: 'ERROR', message: e.message ?? 'Failed to remove account' };
+      }
+    }
+
+    case 'PROVING_CHECK': {
+      try {
+        const serialized = new Uint8Array(msg.serializedPreimage);
+        const keyMaterial = msg.zkConfig
+          ? zkConfigToProvingKeyMaterial({
+              circuitId: msg.keyLocation,
+              proverKey: new Uint8Array(msg.zkConfig.proverKey),
+              verifierKey: new Uint8Array(msg.zkConfig.verifierKey),
+              zkir: new Uint8Array(msg.zkConfig.zkir),
+            })
+          : undefined;
+
+        const payload = createCheckPayload(serialized, keyMaterial?.ir);
+
+        const cfg = resolveConfig();
+        const checkUrl = cfg.proofServer.replace(/\/$/, '') + '/check';
+        const response = await fetch(checkUrl, {
+          method: 'POST',
+          body: new Uint8Array(payload),
+          headers: { 'Content-Type': 'application/octet-stream' },
+          signal: AbortSignal.timeout(300000),
+        });
+        if (!response.ok) {
+          throw new Error(`Proof server check failed: ${response.status} ${response.statusText}`);
+        }
+        const buf = await response.arrayBuffer();
+        const parsed = parseCheckResult(new Uint8Array(buf));
+
+        return {
+          type: 'PROVING_CHECK_RESULT',
+          result: parsed.map((v: bigint | undefined) => (v !== undefined ? v.toString() : undefined)),
+        };
+      } catch (e: any) {
+        return { type: 'ERROR', message: `Proving check failed: ${e.message}` };
+      }
+    }
+
+    case 'PROVING_PROVE': {
+      try {
+        const serialized = new Uint8Array(msg.serializedPreimage);
+        const keyMaterial = msg.zkConfig
+          ? zkConfigToProvingKeyMaterial({
+              circuitId: msg.keyLocation,
+              proverKey: new Uint8Array(msg.zkConfig.proverKey),
+              verifierKey: new Uint8Array(msg.zkConfig.verifierKey),
+              zkir: new Uint8Array(msg.zkConfig.zkir),
+            })
+          : undefined;
+
+        const overwriteBindingInput = msg.overwriteBindingInput ? BigInt(msg.overwriteBindingInput) : undefined;
+        const payload = createProvingPayload(serialized, overwriteBindingInput, keyMaterial);
+
+        const cfg = resolveConfig();
+        const proveUrl = cfg.proofServer.replace(/\/$/, '') + '/prove';
+        const response = await fetch(proveUrl, {
+          method: 'POST',
+          body: new Uint8Array(payload),
+          headers: { 'Content-Type': 'application/octet-stream' },
+          signal: AbortSignal.timeout(300000),
+        });
+        if (!response.ok) {
+          throw new Error(`Proof server prove failed: ${response.status} ${response.statusText}`);
+        }
+        const buf = await response.arrayBuffer();
+
+        return {
+          type: 'PROVING_PROVE_RESULT',
+          result: Array.from(new Uint8Array(buf)),
+        };
+      } catch (e: any) {
+        return { type: 'ERROR', message: `Proving failed: ${e.message}` };
+      }
     }
   }
 }

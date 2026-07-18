@@ -7,7 +7,9 @@
     "build:bg": "vite build",
     "build:inpage": "vite build --config vite.inpage.config.ts",
     "build": "npm run build:bg && npm run build:inpage && rm -rf dist/popup && cp -r src/popup dist/popup && cp -r src/icons dist/icons && cp manifest.json dist/manifest.json",
-    "dev": "node scripts/dev.js"
+    "build:firefox": "FIREFOX=true npm run build:bg && FIREFOX=true npm run build:inpage && rm -rf dist-firefox/popup && cp -r src/popup dist-firefox/popup && cp -r src/icons dist-firefox/icons && cp manifest.firefox.json dist-firefox/manifest.json && cp src/background.html dist-firefox/background.html",
+    "dev": "node scripts/dev.js",
+    "dev:firefox": "node scripts/dev.js --firefox"
   },
   "dependencies": {
     "@midnight-ntwrk/ledger-v8": "^8.1.0",

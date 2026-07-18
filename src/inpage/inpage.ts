@@ -1,10 +1,6 @@
 import { Buffer } from 'buffer';
 globalThis.Buffer = Buffer;
 
-import { httpClientProvingProvider } from '@midnight-ntwrk/midnight-js-http-client-proof-provider';
-import { parseCoinPublicKeyToHex, parseEncPublicKeyToHex } from '@midnight-ntwrk/midnight-js-utils';
-import { NetworkId } from '@midnight-ntwrk/midnight-js-network-id';
-
 const WALLET_ID = 'midnight-wallet';
 
 interface PendingRequest {
@@ -21,7 +17,6 @@ type ReqFn = (method: string, params?: any[], timeoutMs?: number) => Promise<any
 
 class WalletAPI {
   private req: ReqFn;
-  private networkId: NetworkId | null = null;
 
   constructor(requestFn: ReqFn) {
     this.req = requestFn;
@@ -29,20 +24,11 @@ class WalletAPI {
 
   async state(): Promise<{ address: string; coinPublicKey: string; encryptionPublicKey: string }> {
     const [addr, shielded] = await Promise.all([this.req('getAddress'), this.req('getShieldedAddresses')]);
-    const nid = await this.getNetworkId();
     return {
       address: addr.unshielded,
-      coinPublicKey: parseCoinPublicKeyToHex(shielded.coinPublicKey, nid),
-      encryptionPublicKey: parseEncPublicKeyToHex(shielded.encryptionPublicKey, nid),
+      coinPublicKey: shielded.coinPublicKey,
+      encryptionPublicKey: shielded.encryptionPublicKey,
     };
-  }
-
-  private async getNetworkId(): Promise<NetworkId> {
-    if (!this.networkId) {
-      const config = await this.req('getConfiguration');
-      this.networkId = config.networkId as NetworkId;
-    }
-    return this.networkId;
   }
 
   private toHex(data: any): string {
@@ -78,11 +64,11 @@ class WalletAPI {
     shieldedCoinPublicKey: string;
     shieldedEncryptionPublicKey: string;
   }> {
-    const [shielded, nid] = await Promise.all([this.req('getShieldedAddresses'), this.getNetworkId()]);
+    const shielded = await this.req('getShieldedAddresses');
     return {
       shieldedAddress: shielded.coinPublicKey,
-      shieldedCoinPublicKey: parseCoinPublicKeyToHex(shielded.coinPublicKey, nid),
-      shieldedEncryptionPublicKey: parseEncPublicKeyToHex(shielded.encryptionPublicKey, nid),
+      shieldedCoinPublicKey: shielded.coinPublicKey,
+      shieldedEncryptionPublicKey: shielded.encryptionPublicKey,
     };
   }
 
@@ -115,24 +101,70 @@ class WalletAPI {
     };
   }
 
-  async getProvingProvider(zkConfigProvider: any): Promise<any> {
-    const config = await this.req('getConfiguration');
-    return httpClientProvingProvider(config.proverServerUri ?? '', zkConfigProvider);
+  async getProvingProvider(zkConfigProvider?: any): Promise<any> {
+    const self = this;
+    return {
+      check: async (serializedPreimage: Uint8Array, keyLocation: string) => {
+        let zkConfig: any;
+        try {
+          zkConfig = await zkConfigProvider?.get?.(keyLocation);
+        } catch {
+          /* ZK config fetch is best-effort */
+        }
+        const result = await self.req('provingCheck', [
+          {
+            serializedPreimage: Array.from(serializedPreimage),
+            keyLocation,
+            zkConfig: zkConfig
+              ? {
+                  proverKey: Array.from(zkConfig.proverKey),
+                  verifierKey: Array.from(zkConfig.verifierKey),
+                  zkir: Array.from(zkConfig.zkir),
+                }
+              : null,
+          },
+        ]);
+        return result.result.map((v: string | undefined | null) => (v != null ? BigInt(v) : undefined));
+      },
+      prove: async (serializedPreimage: Uint8Array, keyLocation: string, overwriteBindingInput?: bigint) => {
+        let zkConfig: any;
+        try {
+          zkConfig = await zkConfigProvider?.get?.(keyLocation);
+        } catch {
+          /* ZK config fetch is best-effort */
+        }
+        const result = await self.req('provingProve', [
+          {
+            serializedPreimage: Array.from(serializedPreimage),
+            keyLocation,
+            overwriteBindingInput: overwriteBindingInput?.toString(),
+            zkConfig: zkConfig
+              ? {
+                  proverKey: Array.from(zkConfig.proverKey),
+                  verifierKey: Array.from(zkConfig.verifierKey),
+                  zkir: Array.from(zkConfig.zkir),
+                }
+              : null,
+          },
+        ]);
+        return new Uint8Array(result.result);
+      },
+    };
   }
 
   // -- Transaction Methods --
 
   async balanceTransaction(tx: string): Promise<{ tx: string }> {
-    return this.req('balanceTransaction', [tx]);
+    return this.req('balanceTransaction', [tx], 300000);
   }
 
   async balanceUnsealedTransaction(tx: string, _options?: any): Promise<{ tx: string }> {
-    const result = await this.req('balanceUnsealedTransaction', [tx, _options]);
+    const result = await this.req('balanceUnsealedTransaction', [tx, _options], 300000);
     return { tx: this.toHex(result.tx) };
   }
 
   async balanceSealedTransaction(tx: string, _options?: any): Promise<{ tx: string }> {
-    const result = await this.req('balanceSealedTransaction', [tx, _options]);
+    const result = await this.req('balanceSealedTransaction', [tx, _options], 300000);
     return { tx: this.toHex(result.tx) };
   }
 
@@ -140,7 +172,7 @@ class WalletAPI {
     outputs: Array<{ kind: 'shielded' | 'unshielded'; type: string; recipient: string; value: bigint }>,
     options?: { ttl?: number },
   ): Promise<{ tx: string }> {
-    const result = await this.req('makeTransfer', [outputs, options]);
+    const result = await this.req('makeTransfer', [outputs, options], 300000);
     return { tx: this.toHex(result.tx) };
   }
 
@@ -149,7 +181,7 @@ class WalletAPI {
     outputs: Array<{ kind: 'shielded' | 'unshielded'; type: string; recipient: string; value: bigint }>,
     options: { ttl?: number },
   ): Promise<{ tx: string }> {
-    const result = await this.req('makeIntent', [inputs, outputs, options]);
+    const result = await this.req('makeIntent', [inputs, outputs, options], 300000);
     return { tx: this.toHex(result.tx) };
   }
 

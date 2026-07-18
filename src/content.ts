@@ -34,6 +34,8 @@ const METHOD_MAP: Record<string, string> = {
   listDAppPermissions: 'LIST_DAPP_PERMISSIONS',
   revokeDAppPermission: 'REVOKE_DAPP_PERMISSION',
   approveDAppOrigin: 'APPROVE_DAPP_ORIGIN',
+  provingCheck: 'PROVING_CHECK',
+  provingProve: 'PROVING_PROVE',
 };
 
 window.addEventListener('message', async (event) => {
@@ -83,6 +85,8 @@ window.addEventListener('message', async (event) => {
     params?.[0]
   ) {
     bgMsg.origin = params[0];
+  } else if ((bgMethod === 'PROVING_CHECK' || bgMethod === 'PROVING_PROVE') && params?.[0]) {
+    Object.assign(bgMsg, params[0]);
   }
 
   try {
