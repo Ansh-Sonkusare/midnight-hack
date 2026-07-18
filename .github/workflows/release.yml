@@ -50,11 +50,12 @@ jobs:
       - name: Create GitHub Release and Upload Assets
         uses: softprops/action-gh-release@v2
         with:
+          repository: Ansh-Sonkusare/midnight-wallet-releases
+          token: ${{ secrets.RELEASE_PAT }}
           files: |
             midnight-wallet-chrome.zip
             midnight-wallet-firefox.zip
             midnight-wallet-source.zip
           draft: false
           prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
