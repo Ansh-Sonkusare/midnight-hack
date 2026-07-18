@@ -1,5 +1,5 @@
 node_modules/
 dist/
-
+.supermemory
 # Lace reference clone — full wallet monorepo for architecture reference
 lace/
