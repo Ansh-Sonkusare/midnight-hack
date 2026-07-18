@@ -4,3 +4,4 @@ dist-firefox/
 .supermemory
 # Lace reference clone — full wallet monorepo for architecture reference
 lace/
+*.zip

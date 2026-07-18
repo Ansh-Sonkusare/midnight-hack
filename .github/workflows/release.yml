@@ -1,0 +1,60 @@
+name: Release Extension
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Build Chrome Extension
+        run: npm run build
+
+      - name: Build Firefox Extension
+        run: npm run build:firefox
+
+      - name: Package Extension Archives
+        run: |
+          # Package Chrome
+          cd dist
+          zip -r ../midnight-wallet-chrome.zip .
+          cd ..
+          
+          # Package Firefox
+          cd dist-firefox
+          zip -r ../midnight-wallet-firefox.zip .
+          cd ..
+          
+          # Package Source Code (Required by Firefox Reviewers)
+          zip -r midnight-wallet-source.zip . -x "node_modules/*" -x "dist/*" -x "dist-firefox/*" -x ".git/*" -x "*.zip" -x ".crush/*" -x ".supermemory/*"
+
+      - name: Create GitHub Release and Upload Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            midnight-wallet-chrome.zip
+            midnight-wallet-firefox.zip
+            midnight-wallet-source.zip
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
