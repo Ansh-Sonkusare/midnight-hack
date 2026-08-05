@@ -1,8 +1,10 @@
 # Midnight Wallet Extension
 
-A self-contained **Midnight** wallet as a browser extension (Manifest V3). It manages a wallet from a seed, sends and receives NIGHT, tracks transaction history, and exposes the **Midnight ConnectedAPI v4** to dApps via `window.midnight['midnight-wallet']`.
+A self-contained **Midnight** wallet as a browser extension (Manifest V3). It manages a wallet from a seed, sends and receives NIGHT, tracks transaction history, supports **multisig vaults** with on-chain approval, and exposes the **Midnight ConnectedAPI v4** to dApps via `window.midnight['midnight-wallet']`.
 
 Works on Chrome and Firefox.
+
+> **Highlight: Multi-sig Vaults** — deploy a threshold-signed vault directly in the extension, manage transfer proposals, and let the built-in executor settle them automatically once the threshold is met. See [Multi-sig Vaults](#multi-sig-vaults).
 
 ---
 
@@ -13,12 +15,56 @@ Works on Chrome and Firefox.
 - **Transaction history** — from the indexer (last 50 blocks) with fallback to the wallet facade's local history
 - **DUST management** — automatic DUST registration and generation
 - **dApp connector** — full ConnectedAPI v4.0.1 (`window.midnight['midnight-wallet']`), origin-based permissions, pending-request queue with approval popup
-- **Vault multisig** — deploy/join a multisig vault contract, propose transfers, approve, and execute; a background executor performs the real NIGHT transfer once a proposal is executed
+- **Vault multisig** — deploy/join a multisig vault contract, propose transfers, approve, execute; a background executor performs the real NIGHT transfer once a proposal is executed (see [below](#multi-sig-vaults))
 - **Multi-network** — localnet (undeployed) plus preview, preprod, and mainnet presets (configurable)
 
 ## Popup
 
 Five tabs: **Send**, **Receive**, **History**, **Vault**, **Settings** (seed import/export, account management, network config, dApp permission management).
+
+## Multi-sig Vaults
+
+The extension ships with a **multisig vault** built on a Compact contract (`src/contracts/multisig/`). The contract is a governance/approval layer: signers propose transfers and vote on them. It does **not** move tokens itself — once enough signers approve and `execute` is called, the extension's **background executor** detects the executed proposal and performs the real NIGHT transfer from the wallet.
+
+```
+Propose(dest, value)
+  → Approve × N (until approvalCount >= threshold)
+    → Execute (marks executed=true on-chain)
+      → Executor polls contract state every 10s
+        → wallet.sendNight(dest, value)   ← the actual transfer
+```
+
+### Vault tab
+
+The **Vault** tab lets you:
+
+- **Deploy a vault** — set a display name and signature `threshold` (default 2). The deployer's derived signer ID becomes the first signer.
+- **Join an existing vault** — paste a contract address and give it a display name.
+- Per vault: **Deposit**, **Propose** a transfer (destination + amount), **Add Signer**, **Approve**, **Execute**, view **State**, and **Remove**.
+
+Each vault shows its live status as `threshold of signers`. The signer ID is derived from the wallet seed (`persistentHash` of a domain prefix + the witness key), so the same seed always maps to the same signer identity.
+
+### Contract circuits
+
+| Circuit | Effect |
+|---|---|
+| `deploy` | Creates the vault with `threshold` + first signer |
+| `addSigner` / `removeSigner` | Add/remove an authorized signer |
+| `changeThreshold` | Change the required approval count |
+| `deposit` | Credit NIGHT into the vault balance |
+| `propose` | Create a transfer request (`destination`, `value`, `calldata`) |
+| `approve` | Cosign a proposal (nonce-deduplicated) |
+| `execute` | Mark a proposal executed once the threshold is reached |
+
+### Background executor
+
+`src/lib/vault-executor.ts` polls each known vault's on-chain state (every 10s). When it finds an executed proposal it hasn't already settled, it calls `wallet.sendNight(destination, value)` and records the nonce in `chrome.storage.local` (per-vault, so restarts don't re-send). Executors start when vaults exist and stop on wallet reset/network switch.
+
+### Implementation
+
+- `src/lib/vault.ts` — provider wiring, contract deployment, `vaultCall`, signer-ID derivation, state decoding
+- `src/lib/vault-zkassets.ts` — embedded BZKIR circuit data; prover/verifier keys served from the extension bundle
+- Proving runs through the configured proof server (`httpClientProofProvider`); state reads use the indexer GraphQL provider
 
 ## Architecture
 
