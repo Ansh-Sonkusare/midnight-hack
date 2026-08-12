@@ -1,0 +1,132 @@
+pragma language_version 0.23;
+
+import CompactStandardLibrary;
+
+export struct AddressDest {
+    bytes: Bytes<32>;
+}
+
+export struct Proposal {
+    destination: AddressDest;
+    value: Uint<64>;
+    calldata: Bytes<32>;
+    executed: Boolean;
+    approvalCount: Uint<16>;
+}
+
+export ledger threshold: Uint<16>;
+export ledger authorizedSigners: Set<Bytes<32>>;
+export ledger proposalNonce: Counter;
+export ledger activeProposals: Map<Uint<64>, Proposal>;
+export ledger approvalRecords: Set<Bytes<32>>;
+export ledger balance: Uint<128>;
+
+witness localSecretKey(): Bytes<32>;
+
+pure circuit deriveSignerId(sk: Bytes<32>): Bytes<32> {
+    const domainPrefix = pad(32, "midnight:multisig:signer:v1");
+    return persistentHash<Vector<2, Bytes<32>>>([domainPrefix, sk]);
+}
+
+pure circuit approvalKey(nonce: Uint<64>, approverId: Bytes<32>): Bytes<32> {
+    return persistentHash<[Uint<64>, Bytes<32>]>([nonce, approverId]);
+}
+
+constructor(sigThreshold: Uint<16>, deployerSignerId: Bytes<32>) {
+    threshold = disclose(sigThreshold);
+    authorizedSigners.insert(disclose(deployerSignerId));
+}
+
+export circuit addSigner(newSignerId: Bytes<32>): [] {
+    const sk = localSecretKey();
+    const callerId = deriveSignerId(sk);
+    assert(authorizedSigners.member(disclose(callerId)), "Only authorized signers can add signers");
+    authorizedSigners.insert(disclose(newSignerId));
+}
+
+export circuit removeSigner(signerToRemove: Bytes<32>): [] {
+    const sk = localSecretKey();
+    const callerId = deriveSignerId(sk);
+    assert(authorizedSigners.member(disclose(callerId)), "Only authorized signers can remove signers");
+    assert(authorizedSigners.member(disclose(signerToRemove)), "Signer not found");
+    authorizedSigners.remove(disclose(signerToRemove));
+}
+
+export circuit changeThreshold(newThreshold: Uint<16>): [] {
+    const sk = localSecretKey();
+    const callerId = deriveSignerId(sk);
+    assert(authorizedSigners.member(disclose(callerId)), "Only authorized signers can change threshold");
+    threshold = disclose(newThreshold);
+}
+
+export circuit deposit(amount: Uint<128>): [] {
+    receiveUnshielded(default<Bytes<32>>, disclose(amount));
+}
+
+export circuit propose(destination: AddressDest, value: Uint<64>, calldata: Bytes<32>): [] {
+    const sk = localSecretKey();
+    const callerId = deriveSignerId(sk);
+    assert(authorizedSigners.member(disclose(callerId)), "Only authorized signers can propose");
+
+    const currentNonce = proposalNonce.read();
+    proposalNonce.increment(1);
+
+    const proposal = Proposal {
+        destination: disclose(destination),
+        value: disclose(value),
+        calldata: disclose(calldata),
+        executed: false,
+        approvalCount: 0
+    };
+    activeProposals.insert(disclose(currentNonce), proposal);
+}
+
+export circuit approve(nonce: Uint<64>): [] {
+    const sk = localSecretKey();
+    const callerId = deriveSignerId(sk);
+    assert(authorizedSigners.member(disclose(callerId)), "Only authorized signers can approve");
+    assert(activeProposals.member(disclose(nonce)), "Proposal does not exist");
+
+    const proposal = activeProposals.lookup(disclose(nonce));
+    assert(!proposal.executed, "Proposal already executed");
+
+    const key = approvalKey(nonce, callerId);
+    assert(!approvalRecords.member(disclose(key)), "Already approved");
+
+    approvalRecords.insert(disclose(key));
+
+    const updatedProposal = Proposal {
+        ...proposal,
+        approvalCount: (proposal.approvalCount + 1) as Uint<16>
+    };
+    activeProposals.insert(disclose(nonce), updatedProposal);
+}
+
+export circuit execute(nonce: Uint<64>): [] {
+    assert(activeProposals.member(disclose(nonce)), "Proposal does not exist");
+
+    const proposal = activeProposals.lookup(disclose(nonce));
+    assert(!proposal.executed, "Proposal already executed");
+    assert(proposal.approvalCount >= threshold, "Not enough approvals");
+
+    const updatedProposal = Proposal {
+        ...proposal,
+        executed: true
+    };
+    activeProposals.insert(disclose(nonce), updatedProposal);
+}
+
+export circuit getApprovalCount(nonce: Uint<64>): Uint<16> {
+    assert(activeProposals.member(disclose(nonce)), "Proposal does not exist");
+    const proposal = activeProposals.lookup(disclose(nonce));
+    return proposal.approvalCount;
+}
+
+export circuit isSigner(signerIdToCheck: Bytes<32>): Boolean {
+    return authorizedSigners.member(disclose(signerIdToCheck));
+}
+
+export circuit isApproved(nonce: Uint<64>, approverId: Bytes<32>): Boolean {
+    const key = approvalKey(nonce, approverId);
+    return approvalRecords.member(disclose(key));
+}

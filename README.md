@@ -1,5 +1,7 @@
 # Midnight Wallet Extension
 
+This project integrates with the Midnight Network.
+
 A self-contained **Midnight** wallet as a browser extension (Manifest V3). It manages a wallet from a seed, sends and receives NIGHT, tracks transaction history, supports **multisig vaults** with on-chain approval, and exposes the **Midnight ConnectedAPI v4** to dApps via `window.midnight['midnight-wallet']`.
 
 Works on Chrome and Firefox.
@@ -145,3 +147,7 @@ Tagging a `v*` tag (or manually running the workflow) triggers `.github/workflow
 - **Dev-mode only**: no password lock; keys are stored as raw seed hex in `chrome.storage.local` (no encryption)
 - DUST fee overhead is `10_000n` (a small reserve buffer, not the actual fee)
 - dApp permissions are origin-based, never expire, and are revoked manually in Settings
+
+## Acknowledgements
+
+Built during an MLH-hosted hackathon using knowledge and resources from [MidSkills](https://github.com/midnightntwrk/midnight-awesome-dapps). Technical guidance and mentorship from [@tusharpamnani](https://github.com/tusharpamnani) helped shape the project and strengthen its integration with Midnight through the ConnectedAPI v4 DApp connector.
